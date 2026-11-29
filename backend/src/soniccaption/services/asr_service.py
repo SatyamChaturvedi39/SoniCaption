@@ -29,7 +29,7 @@ import numpy as np
 
 ASR_SAMPLE_RATE = 16000
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-GROQ_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
+GROQ_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "whisper-large-v3")
 LOCAL_MODEL = os.environ.get("FASTER_WHISPER_MODEL", "base")
 # 16 kHz mono 16-bit WAV is 32 kB/s, so 10-minute chunks (~19 MB) stay under Groq's 25 MB free-tier limit.
 GROQ_CHUNK_SECONDS = 600
@@ -80,6 +80,21 @@ def _clean(result: dict) -> dict:
             "language": result.get("language"), "warnings": result.get("warnings", [])}
 
 
+def _is_low_confidence_segment(no_speech_prob: float | None, avg_logprob: float | None, compression_ratio: float | None) -> bool:
+    """Drop Whisper noise hallucinations / garbled decoding segments using native segment probabilities."""
+    if no_speech_prob is not None and float(no_speech_prob) >= 0.72:
+        return True
+    if avg_logprob is not None:
+        lp = float(avg_logprob)
+        if lp <= -1.35:
+            return True
+        if lp <= -1.05 and no_speech_prob is not None and float(no_speech_prob) >= 0.35:
+            return True
+    if compression_ratio is not None and float(compression_ratio) >= 2.6:
+        return True
+    return False
+
+
 # --------------------------------------------------------------------------- providers
 class GroqASRProvider:
     name = "groq-whisper"
@@ -90,13 +105,16 @@ class GroqASRProvider:
             raise ASRError("GROQ_API_KEY is not set.")
         self.model, self.timeout = model, timeout
 
-    def _post(self, wav: bytes, language: str | None) -> dict:
+    def _post(self, wav: bytes, language: str | None, prompt: str | None = None) -> dict:
         import requests
         data = [("model", self.model), ("response_format", "verbose_json"),
                 ("timestamp_granularities[]", "segment"), ("timestamp_granularities[]", "word"),
                 ("temperature", "0")]
         if language:
             data.append(("language", language))
+        clean_prompt = str(prompt or "").strip()
+        if clean_prompt:
+            data.append(("prompt", clean_prompt[-220:]))
         for attempt in range(2):                                     # one retry on rate limit / server error
             r = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {self.api_key}"},
                               files={"file": ("audio.wav", wav, "audio/wav")}, data=data, timeout=self.timeout)
@@ -109,22 +127,28 @@ class GroqASRProvider:
             raise ASRError(f"Groq API error {r.status_code}: {msg}")
         raise ASRError("Groq API did not respond successfully.")
 
-    def transcribe(self, audio_path: str | Path, language: str | None = None) -> dict:
+    def transcribe(self, audio_path: str | Path, language: str | None = None, prompt: str | None = None) -> dict:
         y = _load_audio(audio_path)
         chunk = GROQ_CHUNK_SECONDS * ASR_SAMPLE_RATE
         segments, detected = [], None
+        rolling_prompt = prompt
         for offset in range(0, max(len(y), 1), chunk):            # long files are sent in chunks
-            resp = self._post(_wav_bytes(y[offset:offset + chunk]), language)
+            resp = self._post(_wav_bytes(y[offset:offset + chunk]), language, prompt=rolling_prompt)
             t0 = offset / ASR_SAMPLE_RATE
-            segs = [{"start": s["start"] + t0, "end": s["end"] + t0, "text": s.get("text", "")}
-                    for s in resp.get("segments", [])]
+            segs = [
+                {"start": s["start"] + t0, "end": s["end"] + t0, "text": s.get("text", "")}
+                for s in resp.get("segments", [])
+                if not _is_low_confidence_segment(s.get("no_speech_prob"), s.get("avg_logprob"), s.get("compression_ratio"))
+            ]
             words = [{"start": w["start"] + t0, "end": w["end"] + t0, "word": w.get("word", "")}
                      for w in resp.get("words", []) or []]
-            if not segs and resp.get("text", "").strip():          # no segments returned: one segment for the chunk
+            if not segs and not resp.get("segments") and resp.get("text", "").strip():  # no segments returned: one segment for the chunk
                 segs = [{"start": t0, "end": t0 + min(chunk, len(y) - offset) / ASR_SAMPLE_RATE, "text": resp["text"]}]
             _attach_words(segs, words)
             segments += segs
             detected = detected or resp.get("language")
+            if segs:
+                rolling_prompt = " ".join(s.get("text", "").strip() for s in segs)[-200:]
         return {"segments": segments, "provider": self.name, "language": language or detected}
 
 
@@ -134,13 +158,19 @@ class FasterWhisperProvider:
     def __init__(self, model_size: str = LOCAL_MODEL):
         self.model_size = model_size
 
-    def transcribe(self, audio_path: str | Path, language: str | None = None) -> dict:
+    def transcribe(self, audio_path: str | Path, language: str | None = None, prompt: str | None = None) -> dict:
         y = _load_audio(audio_path)
         model = _load_faster_whisper(self.model_size)
-        seg_iter, info = model.transcribe(y, language=language, word_timestamps=True, vad_filter=False, beam_size=5)
-        segments = [{"start": s.start, "end": s.end, "text": s.text,
-                     "words": [{"start": w.start, "end": w.end, "word": w.word} for w in (s.words or [])]}
-                    for s in seg_iter]
+        kwargs: dict = {"language": language, "word_timestamps": True, "vad_filter": False, "beam_size": 5}
+        if prompt and str(prompt).strip():
+            kwargs["initial_prompt"] = str(prompt).strip()[-220:]
+        seg_iter, info = model.transcribe(y, **kwargs)
+        segments = [
+            {"start": s.start, "end": s.end, "text": s.text,
+             "words": [{"start": w.start, "end": w.end, "word": w.word} for w in (s.words or [])]}
+            for s in seg_iter
+            if not _is_low_confidence_segment(getattr(s, "no_speech_prob", None), getattr(s, "avg_logprob", None), getattr(s, "compression_ratio", None))
+        ]
         return {"segments": segments, "provider": f"{self.name}-{self.model_size}",
                 "language": language or getattr(info, "language", None)}
 
@@ -155,7 +185,7 @@ def _load_faster_whisper(model_size: str):
 
 
 # ------------------------------------------------------------------------ public API
-def transcribe_audio(audio_path: str | Path, language: str | None = None, provider: str = "auto") -> dict:
+def transcribe_audio(audio_path: str | Path, language: str | None = None, provider: str = "auto", prompt: str | None = None) -> dict:
     """Transcribe an audio file.
 
     provider="auto"   Groq if GROQ_API_KEY is set, otherwise local; falls back to local if Groq fails
@@ -167,7 +197,7 @@ def transcribe_audio(audio_path: str | Path, language: str | None = None, provid
     warnings_: list[str] = []
     if provider in ("auto", "groq") and (provider == "groq" or os.environ.get("GROQ_API_KEY")):
         try:
-            return _clean(GroqASRProvider().transcribe(audio_path, language))
+            return _clean(GroqASRProvider().transcribe(audio_path, language, prompt=prompt))
         except ASRError as e:
             if provider == "groq" or "not found" in str(e) or "Could not decode" in str(e):
                 raise
@@ -175,7 +205,7 @@ def transcribe_audio(audio_path: str | Path, language: str | None = None, provid
     elif provider == "auto":
         warnings_.append("GROQ_API_KEY not set; used local faster-whisper.")
     try:
-        result = FasterWhisperProvider().transcribe(audio_path, language)
+        result = FasterWhisperProvider().transcribe(audio_path, language, prompt=prompt)
     except ASRError:
         raise
     except Exception as e:  # noqa: BLE001

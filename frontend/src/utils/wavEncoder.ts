@@ -5,7 +5,7 @@
  */
 
 export const RAW_MIC_CONSTRAINTS: MediaTrackConstraints = {
-  echoCancellation: true,
+  echoCancellation: false,
   noiseSuppression: false,
   autoGainControl: true,
   channelCount: 1,
@@ -25,40 +25,73 @@ export function startContinuousPcmMonitor(
 
   const nativeSr = ctx.sampleRate
   const warmupSamples = Math.round(nativeSr * 0.25) // skip initial hardware switch-on transient
-  const targetChunkSamples = Math.max(1600, Math.round((nativeSr * chunkMs) / 1000))
+  const minChunkSamples = Math.max(1600, Math.round((nativeSr * Math.min(chunkMs, 2600)) / 1000))
+  const maxChunkSamples = Math.max(minChunkSamples, Math.round((nativeSr * 7000) / 1000))
+  const silenceHangMs = 680
   let skipped = 0
   let chunks: Float32Array[] = []
   let buffered = 0
+  let silentMs = 0
+  let sawSpeech = false
+  let ambientFloor = 0.008
   let stopped = false
+
+  const flushChunk = () => {
+    if (buffered < Math.round(nativeSr * 0.6)) return
+    const merged = new Float32Array(buffered)
+    let pos = 0
+    for (const c of chunks) {
+      merged.set(c, pos)
+      pos += c.length
+    }
+    chunks = []
+    buffered = 0
+    silentMs = 0
+    sawSpeech = false
+    const resampled = resampleSinc(merged, nativeSr, 16000)
+    const wavBytes = encodePcm16Wav(resampled, 16000)
+    onChunk(new File([wavBytes], `watch-${Date.now()}.wav`, { type: 'audio/wav' }))
+  }
 
   processor.onaudioprocess = (ev) => {
     if (stopped) return
     const input = ev.inputBuffer.getChannelData(0)
+    let slice: Float32Array = input
     if (skipped < warmupSamples) {
       const needSkip = Math.min(input.length, warmupSamples - skipped)
       skipped += needSkip
       if (needSkip >= input.length) return
-      const rem = new Float32Array(input.subarray(needSkip))
-      chunks.push(rem)
-      buffered += rem.length
+      slice = new Float32Array(input.subarray(needSkip))
     } else {
-      const copy = new Float32Array(input)
-      chunks.push(copy)
-      buffered += copy.length
+      slice = new Float32Array(input)
     }
 
-    if (buffered >= targetChunkSamples) {
-      const merged = new Float32Array(buffered)
-      let pos = 0
-      for (const c of chunks) {
-        merged.set(c, pos)
-        pos += c.length
-      }
-      chunks = []
-      buffered = 0
-      const resampled = resampleLinear(merged, nativeSr, 16000)
-      const wavBytes = encodePcm16Wav(resampled, 16000)
-      onChunk(new File([wavBytes], `watch-${Date.now()}.wav`, { type: 'audio/wav' }))
+    let sumSq = 0
+    for (let i = 0; i < slice.length; i++) sumSq += slice[i] * slice[i]
+    const blockRms = Math.sqrt(sumSq / Math.max(1, slice.length))
+    const blockMs = (slice.length / nativeSr) * 1000
+
+    // Track quiet room baseline conservatively so quiet conversational turns remain active
+    if (blockRms < ambientFloor * 1.45) {
+      ambientFloor = ambientFloor * 0.92 + blockRms * 0.08
+    }
+    const voiceThresh = Math.max(0.009, ambientFloor * 2.4)
+    if (blockRms >= voiceThresh) {
+      sawSpeech = true
+      silentMs = 0
+    } else {
+      silentMs += blockMs
+    }
+
+    chunks.push(slice)
+    buffered += slice.length
+
+    // Wait up to 7.0s for a >=680ms natural pause while speaking instead of chopping mid-clause
+    const hitMaxCeiling = buffered >= maxChunkSamples
+    const hitNaturalPause = buffered >= minChunkSamples && silentMs >= silenceHangMs
+    const hitIdleFlush = buffered >= Math.round((nativeSr * chunkMs) / 1000) && !sawSpeech
+    if (hitMaxCeiling || hitNaturalPause || hitIdleFlush) {
+      flushChunk()
     }
   }
 
@@ -75,17 +108,41 @@ export function startContinuousPcmMonitor(
   }
 }
 
-function resampleLinear(samples: Float32Array, origSr: number, targetSr: number): Float32Array {
+function resampleSinc(samples: Float32Array, origSr: number, targetSr: number): Float32Array {
   if (origSr === targetSr || samples.length < 2) return samples
   const outLen = Math.max(1, Math.round((samples.length * targetSr) / origSr))
   const out = new Float32Array(outLen)
-  const ratio = (samples.length - 1) / Math.max(1, outLen - 1)
+  const ratio = origSr / targetSr
+  if (origSr <= targetSr) {
+    const linRatio = (samples.length - 1) / Math.max(1, outLen - 1)
+    for (let i = 0; i < outLen; i++) {
+      const srcIdx = i * linRatio
+      const lo = Math.floor(srcIdx)
+      const hi = Math.min(samples.length - 1, lo + 1)
+      const frac = srcIdx - lo
+      out[i] = samples[lo] * (1 - frac) + samples[hi] * frac
+    }
+    return out
+  }
+  // Windowed-sinc anti-aliasing low-pass FIR decimator (prevents 8–24 kHz sibilant aliasing)
+  const scale = targetSr / origSr
+  const fc = 0.45 * scale
+  const half = Math.max(8, Math.round(6 / scale))
   for (let i = 0; i < outLen; i++) {
-    const srcIdx = i * ratio
-    const lo = Math.floor(srcIdx)
-    const hi = Math.min(samples.length - 1, lo + 1)
-    const frac = srcIdx - lo
-    out[i] = samples[lo] * (1 - frac) + samples[hi] * frac
+    const center = i * ratio
+    const j0 = Math.max(0, Math.floor(center - half))
+    const j1 = Math.min(samples.length - 1, Math.ceil(center + half))
+    let sum = 0
+    let wSum = 0
+    for (let j = j0; j <= j1; j++) {
+      const dx = j - center
+      const sinc = Math.abs(dx) < 1e-6 ? 1 : Math.sin(2 * Math.PI * fc * dx) / (2 * Math.PI * fc * dx)
+      const hann = 0.5 * (1 + Math.cos((Math.PI * dx) / (half + 1)))
+      const w = sinc * hann
+      sum += samples[j] * w
+      wSum += w
+    }
+    out[i] = wSum > 0 ? sum / wSum : samples[Math.min(samples.length - 1, Math.round(center))]
   }
   return out
 }

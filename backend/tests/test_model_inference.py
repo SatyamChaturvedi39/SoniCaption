@@ -93,4 +93,5 @@ TEAM_WEIGHTS = sc.DEFAULT_MODEL_DIR / "soniccaption_esc50_resnet.pt"
 def test_team_resnet_weights_load():
     m = sc.load_sound_model()
     assert m.kind == "resnet" and len(m.labels) == 10
+    assert "siren" not in m.labels
     assert len(sc.classify_audio_window(noise(2.0), 16000, m)) == 10

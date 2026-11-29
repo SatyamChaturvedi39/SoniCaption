@@ -84,6 +84,9 @@ def test_corporate_meeting_actions_and_scenario(monkeypatch):
     assert scen["question_count"] == 1
     assert scen["action_count"] == 2
     assert "Lighthearted" in scen["meeting_mood"] or any("laughter" in c.lower() for c in scen["active_cues"])
+    assert "clapping" not in agent_service.URGENT_SOUNDS
+    casual = agent_service.extract_corporate_action_items([{"start": 0.0, "end": 2.5, "speaker": "Speaker 1", "text": "It's been a day, and I'll be able to get it."}])
+    assert casual == []
 
 
 def test_scenario_avoids_substring_false_positives(monkeypatch):

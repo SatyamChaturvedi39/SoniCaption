@@ -20,11 +20,8 @@ DEFAULT_GROQ_CHAT_MODEL = "openai/gpt-oss-20b"
 _FALLBACK_CHAT_MODELS = ("openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b")
 
 URGENT_SOUNDS = {
-    "siren": ("high", "Emergency siren detected"),
-    "glass_breaking": ("high", "Possible glass break / impact detected"),
-    "door_wood_knock": ("medium", "Door knock heard — check entrance"),
-    "dog": ("medium", "Dog barking detected"),
-    "coughing": ("info", "Repeated coughing detected"),
+    "glass_breaking": ("high", "Glass break / sharp impact detected"),
+    "door_wood_knock": ("medium", "Door knock / desk tap heard"),
 }
 
 _LABEL_TO_KEY = {display.lower(): key for key, (display, _) in SOUND_TAGS.items()}
@@ -110,6 +107,12 @@ def extract_corporate_action_items(speech_segments: Optional[List[Dict[str, Any]
                     continue
                 task_clean, deadline = _format_deadline(raw_body)
                 if len(task_clean) < 3:
+                    continue
+                if deadline == "Unscheduled" and re.match(
+                    r"^(?:be\s+able\s+to|try\s+to|have\s+to\s+(?:go|leave|see)|get\s+(?:it|that|this|one)|do\s+(?:it|that|this)|see|know|think|say|go|come)\b",
+                    task_clean,
+                    re.IGNORECASE,
+                ):
                     continue
                 task_title = (task_clean[:1].upper() + task_clean[1:])[:120]
                 dedup_key = f"{owner.lower()}::{task_title.lower()}"

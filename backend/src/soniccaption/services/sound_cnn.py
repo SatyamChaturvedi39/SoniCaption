@@ -235,8 +235,8 @@ def _is_stationary_ambient_prediction(
     hf_ratio: float = 0.0,
 ) -> bool:
     """Reject closed-set CNN guesses triggered by quiet room noise, steady fan airflow, or silent edge cliffs."""
-    # Quiet standalone ESC-50 / clean clips with high dynamic impulse burst (e.g. distant clapping) need lower floor
-    if baseline_rms < 0.008 and dyn_db >= 14.0 and score >= 0.60 and label in ("clapping", "door_wood_knock", "footsteps"):
+    # Quiet standalone ESC-50 / clean clips with high dynamic impulse burst (e.g. distant clapping/tapping) need lower floor
+    if baseline_rms < 0.008 and dyn_db >= 14.0 and score >= 0.60 and label in ("clapping", "door_wood_knock", "desk_tapping", "desk_banging", "footsteps"):
         rms_floor = 0.004
         peak_floor = 0.0085
     else:
@@ -255,7 +255,14 @@ def _is_stationary_ambient_prediction(
         return not (is_clean_rain or is_heavy_downpour)
 
     if label == "clapping":
-        return not (rms >= max(0.004 if baseline_rms < 0.008 and dyn_db >= 14.0 else 0.018, 1.6 * baseline_rms) and score >= 0.60 and sfm < 0.45)
+        # Clapping / footsteps / impacts carry real dynamic onset range (dyn_db >= 4.0 dB);
+        # reject flat continuous background noise (steady rain, fan airflow, continuous hum).
+        return not (
+            (dyn_db >= 4.0 or prom_db >= 4.0)
+            and rms >= max(0.004 if baseline_rms < 0.008 and dyn_db >= 14.0 else 0.018, 1.6 * baseline_rms)
+            and score >= 0.60
+            and sfm < 0.45
+        )
 
     if label == "glass_breaking":
         # Genuine shattering glass carries sustained >3kHz energy and coherent bursts (not dead-silent onset cliffs)
@@ -263,11 +270,11 @@ def _is_stationary_ambient_prediction(
             return True
 
     if label == "siren":
-        return sfm > 0.22 or p95_rms < max(0.022, 1.8 * baseline_rms)
+        return sfm > 0.08 or p95_rms < max(0.030, 2.0 * baseline_rms)
 
-    if label in ("laughing", "coughing", "sneezing"):
-        # Vocal/cough bursts must actually occupy the window (not <0.5s speech onset bleeding out of silence)
-        if sil_frac >= 0.55 or sfm >= 0.48:
+    if label in ("laughing", "giggling", "coughing", "sneezing", "scoffing"):
+        # Allow discrete short coughs/giggles/laughs inside 2s windows while rejecting continuous dead silence or white noise
+        if sil_frac >= 0.90 or sfm >= 0.48 or p95_rms < max(peak_floor, 1.8 * baseline_rms):
             return True
 
     # Transient / modulated classes
@@ -279,7 +286,10 @@ def _is_stationary_ambient_prediction(
 def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2.0, hop_s: float = 0.5,
                         threshold: float = 0.5, silence_rms: float = 0.003,
                         model: SoundModel | None = None, ignore_ambient: bool = False,
-                        baseline_rms: float = 0.0, model_source: str | None = None) -> list[dict]:
+                        baseline_rms: float = 0.0, model_source: str | None = None,
+                        exclude_labels: set[str] | tuple[str, ...] | None = None,
+                        label_remap: dict[str, str] | None = None,
+                        meeting_percussive_rules: bool = False) -> list[dict]:
     """Slide a window over the clip and return sound events (raw: merging/fusion happens in timeline.fusion)."""
     m = model or load_sound_model(model_source=model_source)
     sr = m.sample_rate
@@ -294,13 +304,37 @@ def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2
     acoustics = [_window_acoustics(x[s:s + W]) for s in starts]
     clip_floor_rms = float(np.percentile([a[1] for a in acoustics], 15)) if acoustics else 0.0
     eff_silence = max(silence_rms, baseline_rms * 1.15) if ignore_ambient and baseline_rms > 0 else silence_rms
+    excluded = {str(lbl).strip().lower() for lbl in (exclude_labels or ())}
+    remap = {str(k).strip().lower(): str(v).strip() for k, v in (label_remap or {}).items()}
 
     events: list[dict] = []
     for s, (rms, p95_rms, dyn_db, sfm, sil_frac, hf_ratio) in zip(starts, acoustics):
         seg = x[s:s + W]
         if rms < eff_silence:
             continue
-        top = classify_audio_window(seg, sr, m)[0]
+        ranked = classify_audio_window(seg, sr, m)
+        # Pool probabilities cleanly across remapped percussive classes (e.g. footsteps + desk_banging -> clapping)
+        # and exclude unwanted labels (e.g. siren) while keeping 'speech' negative guard intact.
+        pooled: dict[str, float] = {}
+        for item in ranked:
+            raw_lbl = str(item["label"]).strip()
+            low_lbl = raw_lbl.lower()
+            if low_lbl in excluded:
+                continue
+            tgt_lbl = remap.get(low_lbl, raw_lbl)
+            pooled[tgt_lbl] = pooled.get(tgt_lbl, 0.0) + float(item["score"])
+        if not pooled:
+            continue
+        best_label, best_score = max(pooled.items(), key=lambda kv: kv[1])
+        if best_label.lower() == "speech":
+            continue
+        # Close-mic hand clapping carries diffuse HF slap energy (hf >= 0.014, sfm >= 0.022),
+        # whereas wooden desk taps/knocks concentrate energy below 3 kHz (hf <= 0.004, sfm <= 0.015).
+        if meeting_percussive_rules and best_label in ("desk_tapping", "door_wood_knock"):
+            if hf_ratio >= 0.014 and sfm >= 0.022 and pooled.get("clapping", 0.0) >= 0.08:
+                best_label = "clapping"
+                best_score = max(best_score, pooled.get("clapping", 0.0))
+        top = {"label": best_label, "score": min(1.0, round(best_score, 4))}
         if top["score"] < threshold:
             continue
         if ignore_ambient and _is_stationary_ambient_prediction(

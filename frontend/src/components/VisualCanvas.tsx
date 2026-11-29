@@ -1,4 +1,17 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+
+function useDarkTheme(): boolean {
+  const [isDark, setIsDark] = useState(() =>
+    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
+  )
+  useEffect(() => {
+    const el = document.documentElement
+    const obs = new MutationObserver(() => setIsDark(el.getAttribute('data-theme') === 'dark'))
+    obs.observe(el, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => obs.disconnect()
+  }, [])
+  return isDark
+}
 
 /** Scientific Inferno perceptual colormap: silence (deep obsidian) -> purple -> crimson -> amber -> bright yellow peaks */
 function infernoColor(norm: number): string {
@@ -59,6 +72,7 @@ export function SpectrogramCanvas({
   mode?: 'stft' | 'mfcc'
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null)
+  const isDark = useDarkTheme()
 
   useEffect(() => {
     const canvas = ref.current
@@ -75,8 +89,12 @@ export function SpectrogramCanvas({
     const plotW = W - padL - padR
     const plotH = H - padT - padB
 
+    const bgColor = isDark ? '#11161f' : '#ffffff'
+    const frameColor = isDark ? '#2a3342' : '#cbd5e1'
+    const axisColor = isDark ? '#94a3b8' : '#475569'
+
     ctx.clearRect(0, 0, W, H)
-    ctx.fillStyle = '#ffffff'
+    ctx.fillStyle = bgColor
     ctx.fillRect(0, 0, W, H)
 
     const rows = matrix.length
@@ -110,12 +128,12 @@ export function SpectrogramCanvas({
     }
 
     // Plot border
-    ctx.strokeStyle = '#cbd5e1'
+    ctx.strokeStyle = frameColor
     ctx.lineWidth = 1
     ctx.strokeRect(padL, padT, plotW, plotH)
 
     // Y-axis ticks
-    ctx.fillStyle = '#475569'
+    ctx.fillStyle = axisColor
     ctx.font = '10px "JetBrains Mono", monospace'
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
@@ -160,11 +178,11 @@ export function SpectrogramCanvas({
       ctx.fillStyle = mode === 'mfcc' ? mfccDivergingColor(norm) : infernoColor(norm)
       ctx.fillRect(barX, padT + yPix, barW, 1.5)
     }
-    ctx.strokeStyle = '#cbd5e1'
+    ctx.strokeStyle = frameColor
     ctx.strokeRect(barX, padT, barW, plotH)
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillStyle = '#475569'
+    ctx.fillStyle = axisColor
     if (mode === 'stft') {
       ctx.fillText('0dB', barX + 13, padT + 6)
       ctx.fillText('-75', barX + 13, padT + plotH - 5)
@@ -173,7 +191,7 @@ export function SpectrogramCanvas({
       ctx.fillText('0', barX + 13, padT + plotH / 2)
       ctx.fillText('-', barX + 13, padT + plotH - 5)
     }
-  }, [matrix, durationSec, maxFreqHz, mode])
+  }, [matrix, durationSec, maxFreqHz, mode, isDark])
 
   return (
     <div className="canvas-frame">
@@ -213,6 +231,7 @@ export function DualLineCanvas({
   formantsHz?: number[]
 }) {
   const ref = useRef<HTMLCanvasElement | null>(null)
+  const isDark = useDarkTheme()
 
   useEffect(() => {
     const canvas = ref.current
@@ -229,8 +248,16 @@ export function DualLineCanvas({
     const plotW = W - padL - padR
     const plotH = H - padT - padB
 
+    const bgColor = isDark ? '#11161f' : '#ffffff'
+    const frameColor = isDark ? '#2a3342' : '#cbd5e1'
+    const gridColor = isDark ? '#1c2432' : '#f1f5f9'
+    const axisColor = isDark ? '#94a3b8' : '#475569'
+    const linePrimary = isDark ? '#fb923c' : '#ea580c'
+    const lineSecondary = isDark ? '#38bdf8' : '#1d4ed8'
+    const formantColor = isDark ? '#34d399' : '#047857'
+
     ctx.clearRect(0, 0, W, H)
-    ctx.fillStyle = '#ffffff'
+    ctx.fillStyle = bgColor
     ctx.fillRect(0, 0, W, H)
 
     const all = secondary?.length ? [...primary, ...secondary] : primary
@@ -258,14 +285,14 @@ export function DualLineCanvas({
     const yTicks = mode === 'spectrum' ? [0, -20, -40, -60] : [yMax, 0, yMin]
     for (const val of yTicks) {
       const y = mapY(val)
-      ctx.strokeStyle = val === 0 && mode === 'waveform' ? '#cbd5e1' : '#f1f5f9'
+      ctx.strokeStyle = val === 0 && mode === 'waveform' ? frameColor : gridColor
       ctx.setLineDash(val === 0 ? [4, 3] : [])
       ctx.beginPath()
       ctx.moveTo(padL, y)
       ctx.lineTo(padL + plotW, y)
       ctx.stroke()
       ctx.setLineDash([])
-      ctx.fillStyle = '#475569'
+      ctx.fillStyle = axisColor
       const lbl = mode === 'spectrum' ? `${val}dB` : val === 0 ? '0' : val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)
       ctx.fillText(lbl, padL - 6, y)
     }
@@ -277,12 +304,12 @@ export function DualLineCanvas({
     for (let i = 0; i <= xTicks; i++) {
       const frac = i / xTicks
       const x = padL + frac * plotW
-      ctx.strokeStyle = '#f1f5f9'
+      ctx.strokeStyle = gridColor
       ctx.beginPath()
       ctx.moveTo(x, padT)
       ctx.lineTo(x, padT + plotH)
       ctx.stroke()
-      ctx.fillStyle = '#475569'
+      ctx.fillStyle = axisColor
       const lbl = mode === 'spectrum' ? `${((frac * maxFreqHz) / 1000).toFixed(0)}kHz` : `${(frac * durationSec).toFixed(1)}s`
       ctx.fillText(lbl, x, padT + plotH + 6)
     }
@@ -303,9 +330,9 @@ export function DualLineCanvas({
       ctx.restore()
     }
 
-    drawSeries(primary, '#ea580c', mode === 'spectrum' ? 0.72 : 0.7, 1.4)
+    drawSeries(primary, linePrimary, mode === 'spectrum' ? 0.72 : 0.7, 1.4)
     if (secondary?.length) {
-      drawSeries(secondary, '#1d4ed8', 0.98, mode === 'spectrum' ? 2.1 : 1.7)
+      drawSeries(secondary, lineSecondary, 0.98, mode === 'spectrum' ? 2.1 : 1.7)
     }
 
     // Formant resonance pins (F1, F2, F3) in Spectrum mode with clean top-margin rows
@@ -322,14 +349,14 @@ export function DualLineCanvas({
         placedLabels.push({ x: clampedX, row })
         const labelY = 3 + row * 13
         ctx.save()
-        ctx.strokeStyle = 'rgba(4, 120, 87, 0.75)'
+        ctx.strokeStyle = isDark ? 'rgba(52, 211, 153, 0.72)' : 'rgba(4, 120, 87, 0.75)'
         ctx.setLineDash([3, 3])
         ctx.lineWidth = 1.2
         ctx.beginPath()
         ctx.moveTo(x, padT)
         ctx.lineTo(x, padT + plotH)
         ctx.stroke()
-        ctx.fillStyle = '#047857'
+        ctx.fillStyle = formantColor
         ctx.font = 'bold 9.5px "JetBrains Mono", monospace'
         ctx.textAlign = 'center'
         ctx.textBaseline = 'top'
@@ -339,16 +366,16 @@ export function DualLineCanvas({
     }
 
     // Frame outline
-    ctx.strokeStyle = '#cbd5e1'
+    ctx.strokeStyle = frameColor
     ctx.lineWidth = 1
     ctx.strokeRect(padL, padT, plotW, plotH)
-  }, [primary, secondary, mode, durationSec, maxFreqHz, formantsHz])
+  }, [primary, secondary, mode, durationSec, maxFreqHz, formantsHz, isDark])
 
   return (
     <div className="canvas-frame">
       <div className="canvas-legend" style={{ marginBottom: subtitle ? 2 : 8 }}>
-        <span><i style={{ background: '#ea580c' }} /> {labelA}</span>
-        {secondary?.length ? <span><i style={{ background: '#1d4ed8' }} /> {labelB}</span> : null}
+        <span><i style={{ background: isDark ? '#fb923c' : '#ea580c' }} /> {labelA}</span>
+        {secondary?.length ? <span><i style={{ background: isDark ? '#38bdf8' : '#1d4ed8' }} /> {labelB}</span> : null}
       </div>
       {subtitle && <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>{subtitle}</div>}
       <canvas ref={ref} width={580} height={185} className="lab-canvas" />

@@ -28,7 +28,7 @@ import {
   sendAgentTurn,
   sendWatchChunk,
 } from '../api'
-import type { ActionItem, AlertItem, MeetingScenario, SessionLog } from '../types'
+import type { ActionItem, MeetingScenario, SessionLog } from '../types'
 import { RAW_MIC_CONSTRAINTS, blobToWavFile, startContinuousPcmMonitor } from '../utils/wavEncoder'
 import { WavePlayer } from './WavePlayer'
 
@@ -352,10 +352,9 @@ export function AgentView({
 }
 
 export function WatchView({
-  onAlertLogged,
   onSessionSaved,
 }: {
-  onAlertLogged: () => void
+  onAlertLogged?: () => void
   onSessionSaved?: (sessionId: number) => void
 }) {
   const [watching, setWatching] = useState(false)
@@ -364,7 +363,6 @@ export function WatchView({
   const [calibrating, setCalibrating] = useState(false)
   const [rmsDb, setRmsDb] = useState(-60)
   const [speechActive, setSpeechActive] = useState(false)
-  const [urgent, setUrgent] = useState<AlertItem | null>(null)
   const [liveQuestion, setLiveQuestion] = useState<string | null>(null)
   const [liveTurns, setLiveTurns] = useState<any[]>([])
   const [liveEvents, setLiveEvents] = useState<any[]>([])
@@ -378,8 +376,10 @@ export function WatchView({
   const baselineRef = useRef(baselineRms)
   const calibratingRef = useRef(calibrating)
   const inFlightRef = useRef(false)
+  const pendingQueueRef = useRef<File[]>([])
   const turnsRef = useRef<any[]>([])
   const eventsRef = useRef<any[]>([])
+  const contextPromptRef = useRef<string>('')
   const speakerProfilesRef = useRef<{ label: string; f0: number }[]>([])
   const [demoBusy, setDemoBusy] = useState(false)
   const [savingLive, setSavingLive] = useState(false)
@@ -427,8 +427,8 @@ export function WatchView({
         bestIdx = idx
       }
     })
-    if (bestSemi <= 2.8 || profiles.length >= 4) {
-      profiles[bestIdx].f0 = profiles[bestIdx].f0 * 0.7 + f0 * 0.3
+    if (bestSemi <= 4.2 || profiles.length >= 3) {
+      profiles[bestIdx].f0 = profiles[bestIdx].f0 * 0.85 + f0 * 0.15
       return profiles[bestIdx].label
     }
     const label = `Speaker ${profiles.length + 1}`
@@ -471,11 +471,30 @@ export function WatchView({
     }
   }
 
-  async function handleChunk(wav: File) {
+  function enqueueChunk(wav: File) {
+    if (pendingQueueRef.current.length >= 4) pendingQueueRef.current.shift()
+    pendingQueueRef.current.push(wav)
+    if (!inFlightRef.current) {
+      void drainChunkQueue()
+    }
+  }
+
+  async function drainChunkQueue() {
     if (inFlightRef.current) return
     inFlightRef.current = true
     try {
-      const res = await sendWatchChunk(wav, denoiseRef.current, baselineRef.current, 'resnet', true)
+      while (pendingQueueRef.current.length > 0) {
+        const nextWav = pendingQueueRef.current.shift()!
+        await processSingleChunk(nextWav)
+      }
+    } finally {
+      inFlightRef.current = false
+    }
+  }
+
+  async function processSingleChunk(wav: File) {
+    try {
+      const res = await sendWatchChunk(wav, denoiseRef.current, baselineRef.current, 'resnet', true, contextPromptRef.current)
       setRmsDb(res.rms_db)
       if (calibratingRef.current && res.noise_rms != null) {
         setBaselineRms(res.noise_rms)
@@ -485,69 +504,97 @@ export function WatchView({
         return
       }
       setSpeechActive(Boolean(res.has_speech))
-      if (res.urgent_alert) {
-        setUrgent(res.urgent_alert)
-        onAlertLogged()
-      }
 
-      const newItems: typeof feed = []
       const nowStr = new Date().toLocaleTimeString()
-
       const speechChunks: any[] = res.speech_chunks || []
-      if (speechChunks.length > 0) {
-        const mapped = speechChunks.map((s) => ({
-          ...s,
-          speaker: assignLiveSpeaker(s.speaker, s.mean_f0_hz),
-        }))
-        turnsRef.current = [...turnsRef.current, ...mapped].slice(-30)
+      const soundEvents: any[] = res.events || []
+
+      const mappedTurns = speechChunks.map((s) => ({
+        ...s,
+        speaker: assignLiveSpeaker(s.speaker, s.mean_f0_hz),
+      }))
+      if (mappedTurns.length > 0) {
+        turnsRef.current = [...turnsRef.current, ...mappedTurns].slice(-30)
+        contextPromptRef.current = turnsRef.current.slice(-3).map((t) => String(t.text || '')).join(' ').trim().slice(-200)
         setLiveTurns(turnsRef.current)
-        mapped.forEach((s) => {
+        mappedTurns.forEach((s) => {
           if (s.is_question) {
             setLiveQuestion(`${s.speaker}: "${s.text}" (${s.question_reason || 'Question'})`)
           }
-          newItems.push({
-            ts: nowStr,
-            kind: 'speech',
-            speaker: s.speaker,
-            emphasis: s.emphasis_tag || 'Neutral',
-            isQuestion: Boolean(s.is_question),
-            qReason: s.question_reason,
-            msg: s.text,
-            rms: res.rms_db,
-          })
         })
       }
 
-      if (res.events?.length) {
-        eventsRef.current = [...eventsRef.current, ...res.events].slice(-20)
+      if (soundEvents.length > 0) {
+        eventsRef.current = [...eventsRef.current, ...soundEvents].slice(-20)
         setLiveEvents(eventsRef.current)
-        res.events.forEach((e: any) => {
-          newItems.push({
-            ts: nowStr,
-            kind: 'sound',
-            msg: `${e.label} (${Math.round(e.confidence * 100)}%)`,
-            cue: e.workplace_cue,
-            rms: res.rms_db,
-          })
-        })
       }
 
-      if (newItems.length > 0) {
-        setFeed((prev) => [...newItems.reverse(), ...prev].slice(0, 25))
-        // Continuously refresh overarching meeting scenario & action commitments
+      if (mappedTurns.length > 0 || soundEvents.length > 0) {
+        setFeed((prev) => {
+          const nextFeed = [...prev]
+          mappedTurns.forEach((s) => {
+            const incomingText = String(s.text || '').trim()
+            if (!incomingText) return
+            const head = nextFeed[0]
+            const headText = head?.msg?.trim() || ''
+            const endsWithAbbrev = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc)\.$/.test(headText)
+            const prevWordCount = (headText.match(/[A-Za-z]+/g) || []).length
+            const prevEndsClean = /[.?!…]["')\]]*$/.test(headText)
+            const prevIncomplete =
+              head &&
+              head.kind === 'speech' &&
+              head.speaker === s.speaker &&
+              (!prevEndsClean || endsWithAbbrev || (prevWordCount < 2 && !/[?!]$/.test(headText)))
+            const startsContinuation = /^[a-z0-9,;]/.test(incomingText)
+            const crossSpeakerContinue =
+              head?.kind === 'speech' &&
+              headText.length < 180 &&
+              startsContinuation &&
+              !prevEndsClean
+            if (prevIncomplete || crossSpeakerContinue || (head?.kind === 'speech' && head.speaker === s.speaker && startsContinuation && head.msg.length < 180)) {
+              const joined = `${headText} ${incomingText}`.replace(/\s+/g, ' ')
+              nextFeed[0] = {
+                ...head,
+                ts: nowStr,
+                msg: joined,
+                emphasis: s.emphasis_tag && s.emphasis_tag !== 'Neutral' ? s.emphasis_tag : head.emphasis,
+                isQuestion: Boolean(head.isQuestion || s.is_question),
+                qReason: s.question_reason || head.qReason,
+                rms: res.rms_db,
+              }
+            } else {
+              nextFeed.unshift({
+                ts: nowStr,
+                kind: 'speech',
+                speaker: s.speaker,
+                emphasis: s.emphasis_tag || 'Neutral',
+                isQuestion: Boolean(s.is_question),
+                qReason: s.question_reason,
+                msg: incomingText,
+                rms: res.rms_db,
+              })
+            }
+          })
+          soundEvents.forEach((e: any) => {
+            nextFeed.unshift({
+              ts: nowStr,
+              kind: 'sound',
+              msg: `${String(e.label || '').replace(/_/g, ' ')} (${Math.round(e.confidence * 100)}%)`,
+              cue: e.workplace_cue,
+              rms: res.rms_db,
+            })
+          })
+          return nextFeed.slice(0, 25)
+        })
         deriveLiveMeetingIntelligence(turnsRef.current, eventsRef.current)
           .then((intel) => {
             if (intel.meeting_scenario) setScenario(intel.meeting_scenario)
             if (intel.action_items) setActionItems(intel.action_items)
           })
           .catch(() => { })
-      } else if (res.has_speech) {
-        setFeed((prev) => [{ ts: nowStr, kind: 'sys' as const, msg: 'Voice activity detected — buffering phrase...', rms: res.rms_db }, ...prev].slice(0, 25))
       }
     } catch (e: any) {
       setErr(e.message || 'Live chunk failed')
-    } finally {
-      inFlightRef.current = false
     }
   }
 
@@ -567,7 +614,7 @@ export function WatchView({
       const stream = await navigator.mediaDevices.getUserMedia({ audio: RAW_MIC_CONSTRAINTS })
       streamRef.current = stream
       setWatching(true)
-      stopCaptureRef.current = startContinuousPcmMonitor(stream, 3000, handleChunk)
+      stopCaptureRef.current = startContinuousPcmMonitor(stream, 2400, enqueueChunk)
     } catch {
       setErr('Microphone permission required for Live Meeting Radar.')
     }
@@ -583,14 +630,6 @@ export function WatchView({
 
   return (
     <div className="content">
-      {urgent && (
-        <div className="urgent-bar">
-          <ShieldAlert size={18} />
-          <span>ROOM ALERT: {urgent.event_label} ({Math.round(urgent.confidence * 100)}%) — {urgent.snippet_text}</span>
-          <button className="secondary-btn" style={{ marginLeft: 'auto' }} onClick={() => setUrgent(null)}>Acknowledge</button>
-        </div>
-      )}
-
       {liveQuestion && (
         <div className="notice-bar" style={{ display: 'flex', alignItems: 'center', gap: 10, borderLeftColor: 'var(--primary)', color: 'var(--ink)' }}>
           <HelpCircle size={16} color="var(--primary)" />
@@ -863,32 +902,42 @@ export function VoiceAuthenticatorView() {
 
         {audioUrl && <div style={{ marginBottom: 16 }}><WavePlayer audioUrl={audioUrl} /></div>}
 
-        {result && (
+        {result && (() => {
+          const aiProb = result.ai_probability ?? (100 - (result.authenticity_score ?? 50))
+          const verdictScore = result.verdict_score ?? (result.is_synthetic ? aiProb : result.authenticity_score)
+          const verdictLabel = result.is_synthetic
+            ? 'AI Probability'
+            : result.authenticity_score >= 65
+              ? 'Human Authenticity'
+              : 'Mixed Score'
+          return (
           <div>
             <div
               className="panel"
               style={{
-                borderLeft: `3px solid ${result.is_synthetic ? 'var(--danger)' : result.authenticity_score >= 68 ? 'var(--signal)' : 'var(--warning)'}`,
+                borderLeft: `3px solid ${result.is_synthetic ? 'var(--danger)' : result.authenticity_score >= 65 ? 'var(--signal)' : 'var(--warning)'}`,
               }}
             >
               <div className="row-between">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                   {result.is_synthetic ? (
                     <ShieldAlert size={28} color="var(--danger)" />
-                  ) : result.authenticity_score >= 68 ? (
+                  ) : result.authenticity_score >= 65 ? (
                     <ShieldCheck size={28} color="var(--signal)" />
                   ) : (
                     <AlertTriangle size={28} color="var(--warning)" />
                   )}
                   <div>
                     <h2 style={{ margin: 0, fontSize: 18 }}>{result.verdict}</h2>
-                    <span className="muted mono">Confidence: {Math.round((result.confidence || 0.8) * 100)}% · Risk Level: {result.risk_level?.toUpperCase()}</span>
+                    <span className="muted mono">
+                      {result.is_synthetic ? `AI Detection Confidence: ${verdictScore}% · Human Likeness: ${result.authenticity_score}%` : `Human Confidence: ${verdictScore}% · AI Risk Score: ${aiProb}%`} · Risk Level: {result.risk_level?.toUpperCase()}
+                    </span>
                   </div>
                 </div>
                 <div style={{ textAlign: 'right' }}>
-                  <small className="muted" style={{ display: 'block', textTransform: 'uppercase', fontSize: 10 }}>Authenticity Index</small>
-                  <b className="mono" style={{ fontSize: 24, color: result.authenticity_score >= 68 ? 'var(--signal)' : result.is_synthetic ? 'var(--danger)' : 'var(--warning)' }}>
-                    {result.authenticity_score}%
+                  <small className="muted" style={{ display: 'block', textTransform: 'uppercase', fontSize: 10 }}>{verdictLabel}</small>
+                  <b className="mono" style={{ fontSize: 24, color: result.is_synthetic ? 'var(--danger)' : result.authenticity_score >= 65 ? 'var(--signal)' : 'var(--warning)' }}>
+                    {verdictScore}%
                   </b>
                 </div>
               </div>
@@ -897,17 +946,33 @@ export function VoiceAuthenticatorView() {
                 <div
                   className="meter-fill"
                   style={{
-                    width: `${result.authenticity_score}%`,
+                    width: `${verdictScore}%`,
                     background: result.is_synthetic
                       ? 'var(--danger)'
-                      : result.authenticity_score >= 68
+                      : result.authenticity_score >= 65
                         ? 'var(--signal)'
                         : 'var(--warning)',
                   }}
                 />
               </div>
 
-              <p style={{ margin: '14px 0 0', fontSize: 13, lineHeight: 1.55 }}>{result.summary}</p>
+              <p style={{ margin: '14px 0 0', fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink)' }}>{result.summary}</p>
+              {Array.isArray(result.reasons) && result.reasons.length > 0 && (
+                <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 6 }}>
+                    {result.authenticity_score >= 65
+                      ? 'Why This Sounds Like a Real Human'
+                      : result.is_synthetic
+                        ? 'Why This Was Flagged as AI-Generated'
+                        : 'Key Acoustic Observations'}
+                  </div>
+                  <ul style={{ margin: 0, paddingLeft: 18, color: 'var(--ink-muted)', fontSize: 12.5, lineHeight: 1.55 }}>
+                    {result.reasons.map((reason: string, idx: number) => (
+                      <li key={idx} style={{ marginBottom: 3 }}>{reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
 
             {result.metrics && (
@@ -935,7 +1000,8 @@ export function VoiceAuthenticatorView() {
               </div>
             )}
           </div>
-        )}
+          )
+        })()}
       </div>
     </div>
   )
@@ -943,16 +1009,16 @@ export function VoiceAuthenticatorView() {
 
 export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
   const rows = [
-    ['clapping', '0.78', '0.88', '0.82', '8'],
-    ['coughing', '0.86', '0.75', '0.80', '8'],
-    ['dog', '0.62', '0.62', '0.62', '8'],
-    ['door_wood_knock', '0.88', '0.88', '0.88', '8'],
-    ['footsteps', '1.00', '0.75', '0.86', '8'],
-    ['glass_breaking', '0.78', '0.88', '0.82', '8'],
-    ['laughing', '0.57', '1.00', '0.73', '8'],
-    ['rain', '0.89', '1.00', '0.94', '8'],
-    ['siren', '1.00', '1.00', '1.00', '8'],
-    ['sneezing', '1.00', '0.25', '0.40', '8'],
+    ['clapping', '0.75', '0.89', '0.81', '27'],
+    ['coughing', '0.69', '0.77', '0.73', '26'],
+    ['desk_tapping', '1.00', '0.69', '0.81', '32'],
+    ['giggling', '0.83', '0.68', '0.75', '22'],
+    ['glass_breaking', '1.00', '0.93', '0.97', '30'],
+    ['keyboard_typing', '0.76', '0.93', '0.83', '27'],
+    ['laughing', '0.82', '0.90', '0.86', '31'],
+    ['scoffing', '0.67', '0.87', '0.75', '23'],
+    ['sneezing', '0.94', '0.85', '0.90', '55'],
+    ['speech (neg guard)', '0.88', '0.79', '0.83', '28'],
   ]
   return (
     <div
@@ -963,7 +1029,7 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
         <div className="panel-header">
           <div>
             <h3>SonicCaption Engine Architecture</h3>
-            <p className="muted" style={{ margin: '3px 0 0' }}>SonicAcousticResNet-18 (Fold-4 Val: 88.75% · Fold-5 Test: 80.00% · Macro-F1: 0.787)</p>
+            <p className="muted" style={{ margin: '3px 0 0' }}>SonicAcousticResNet-18 (Fold-4 Val: 88.68% · Fold-5 Test: 83.39% · Macro-F1: 0.825 · Scratch CNN Baseline: 69.10%)</p>
           </div>
           <button className="secondary-btn" onClick={onClose}><X size={14} /> Close</button>
         </div>
@@ -972,14 +1038,17 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
           DCT+F0 two-stage Speaker Diarization, Subsequence DTW query spotter, Silero VAD, Discrete Markov Scene &amp; Prosody HMM smoothing, Groq Whisper v3 + openai/gpt-oss-20b Copilot.
         </p>
         <table className="data-table">
-          <thead><tr><th>ESC-50 Category</th><th>Precision</th><th>Recall</th><th>F1-Score</th><th>Support</th></tr></thead>
+          <thead><tr><th>ESC-50 + FSD50K Class</th><th>Precision</th><th>Recall</th><th>F1-Score</th><th>Support</th></tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r[0]}><td><code>{r[0]}</code></td><td className="mono">{r[1]}</td><td className="mono">{r[2]}</td><td className="mono"><b>{r[3]}</b></td><td className="mono">{r[4]}</td></tr>
             ))}
           </tbody>
         </table>
-        <div style={{ marginTop: 14, fontSize: 12 }} className="tag ok"><CheckCircle2 size={13} /> Weights Loaded: backend/src/soniccaption/services/weights/</div>
+        <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ fontSize: 12 }} className="tag ok"><CheckCircle2 size={13} /> Weights Loaded: backend/src/soniccaption/services/weights/</div>
+          <div className="meta-line">10-class trained vocabulary: merges applause, footsteps &amp; heavy impacts into <code>clapping</code> and omits <code>siren</code> for indoor meeting accuracy.</div>
+        </div>
       </div>
     </div>
   )
@@ -1023,10 +1092,10 @@ export function AccessibilityGuideView({ onNavigate }: { onNavigate: (tab: 'work
             </button>
           </div>
           <p className="muted" style={{ marginTop: 0 }}>
-            A fine-tuned 10-class ResNet-18 classifier with Silero VAD speech masking and room-floor calibration surfaces social and safety cues while filtering out steady AC or fan noise:
+            A fine-tuned ResNet-18 classifier (ESC-50 + FSD50K) with Silero VAD speech masking and room-floor calibration surfaces social and workplace cues while filtering out steady AC or fan noise:
           </p>
           <div className="meta-line" style={{ marginTop: 10 }}>
-            Laughter (banter) · Clapping (agreement) · Door knock (entrance / desk tap) · Glass breaking (loud impact) · Siren (safety alert)
+            Clapping (applause / heavy desk impacts) · Laughing &amp; giggling (banter) · Coughing &amp; sneezing · Scoffing · Desk tapping · Keyboard typing · Glass breaking
           </div>
         </section>
 
@@ -1114,7 +1183,7 @@ export function AccessibilityGuideView({ onNavigate }: { onNavigate: (tab: 'work
                 <td><b style={{ color: 'var(--ink)' }}>SonicCaption</b></td>
                 <td><span style={{ color: 'var(--signal)', fontWeight: 500 }}>Whisper + Diarization</span></td>
                 <td>1-word tag + pitch rise</td>
-                <td>ResNet-18 (80%)</td>
+                <td>ResNet-18 (83.4%)</td>
                 <td>Owner · Task · Deadline</td>
                 <td><span style={{ color: 'var(--signal)', fontWeight: 500 }}>Vocal Forensics</span></td>
                 <td className="mono" style={{ fontSize: 11 }}>.srt .vtt .json .csv .txt</td>

@@ -185,10 +185,19 @@ def test_stationary_fan_noise_suppressed_while_tonal_siren_kept():
     hiss = (0.035 * rng.normal(0.0, 1.0, int(sr * 3.0))).astype(np.float32)
     assert detect_sound_events(hiss, sr, threshold=0.0, silence_rms=0.012, ignore_ambient=True, baseline_rms=0.030) == []
 
-    # Loud tonal siren sweeping above room fan must still survive ambient rejection
+    # Non-stationary impulsive cue above room fan (or synthetic sweep in siren-enabled fixture) must survive ambient rejection
+    import os
+    from soniccaption.audio.io import load_audio
+    if os.path.exists("test_audio/esc50_fold5_coughing.wav"):
+        cough = load_audio("test_audio/esc50_fold5_coughing.wav", target_sr=sr, to_mono=True, normalize_peak=False).samples[: t.size]
+        mixed_cough = (fan[: cough.size] + 0.6 * cough).astype(np.float32)
+        ev_mix = detect_sound_events(mixed_cough, sr, threshold=0.35, silence_rms=0.012, ignore_ambient=True, baseline_rms=0.012)
+        assert any(e["label"] == "coughing" for e in ev_mix)
+
+    # Flat continuous tonal sweep is NOT emitted as a meeting emergency alert
     siren = (fan + 0.25 * np.sin(2.0 * np.pi * np.cumsum(700.0 + 250.0 * np.sin(2.0 * np.pi * 1.5 * t)) / sr)).astype(np.float32)
     events = detect_sound_events(siren, sr, threshold=0.30, silence_rms=0.012, ignore_ambient=True)
-    assert any(e["label"] == "siren" for e in events)
+    assert all(e["label"] != "siren" for e in events)
 
 
 def test_prosody_analysis_prosody_hmm_and_subsequence_dtw_spotter():
@@ -328,3 +337,86 @@ def test_sentence_splitting_abbreviations_vad_gaps_and_sound_gates():
     assert _is_stationary_ambient_prediction("glass_breaking", 0.97, 0.058, 0.060, 43.0, 0.035, 0.010, baseline_rms=0.0, sil_frac=0.79, hf_ratio=0.474) is False
     assert _is_stationary_ambient_prediction("glass_breaking", 0.90, 0.08, 0.15, 40.0, 1.0, 0.048, baseline_rms=0.002, sil_frac=0.62, hf_ratio=0.002) is True
     assert _is_stationary_ambient_prediction("laughing", 0.92, 0.02, 0.04, 30.0, 1.0, 0.01, baseline_rms=0.002, sil_frac=0.70, hf_ratio=0.01) is True
+    # Discrete short cough bursts (0.4s-0.7s inside a 2.0s window -> sil_frac ~0.72) must not be dropped,
+    # while broad cough spectra misguessed as siren (sfm > 0.08) must be rejected.
+    assert _is_stationary_ambient_prediction("coughing", 0.83, 0.03, 0.09, 24.0, 0.25, 0.008, baseline_rms=0.002, sil_frac=0.72, hf_ratio=0.18) is False
+    assert _is_stationary_ambient_prediction("siren", 0.70, 0.03, 0.09, 24.0, 0.16, 0.008, baseline_rms=0.002, sil_frac=0.60, hf_ratio=0.12) is True
+
+
+def test_authenticator_reasons_and_hallucination_filter():
+    from soniccaption.algorithms.authenticator import detect_synthetic_voice
+    from app.main import _is_nonlexical_asr_hallucination
+
+    sr = 16000
+    rng = np.random.default_rng(7)
+    t = np.linspace(0.0, 2.0, 2 * sr, endpoint=False)
+    f0_t = 140.0 + 16.0 * np.sin(2.0 * np.pi * 0.8 * t) + 1.6 * rng.normal(0.0, 1.0, t.size)
+    ph = np.cumsum(2.0 * np.pi * f0_t / sr)
+    sig_hum = (
+        0.5 * (1.0 + 0.25 * np.sin(2.0 * np.pi * 2.2 * t) + 0.08 * rng.normal(0.0, 1.0, t.size))
+        * (0.6 * np.sin(ph) + 0.35 * np.sin(2.0 * ph) + 0.2 * np.sin(3.0 * ph) + 0.08 * rng.normal(0.0, 1.0, t.size))
+    ).astype(np.float32)
+    res_hum = detect_synthetic_voice(sig_hum, sr=sr, speech_intervals=[{"start": 0.0, "end": 2.0}])
+    assert res_hum["verdict"] == "Authentic Human Voice"
+    assert res_hum["verdict_score"] >= 65
+    assert res_hum["authenticity_score"] + res_hum["ai_probability"] == 100
+    assert isinstance(res_hum.get("reasons"), list) and len(res_hum["reasons"]) >= 1
+    assert "human" in res_hum["summary"].lower()
+
+    res_synth = detect_synthetic_voice(
+        generate_synthetic_signal("vowel_ah", duration=1.5, sr=sr, f0=130.0).samples,
+        sr=sr,
+        speech_intervals=[{"start": 0.0, "end": 1.5}],
+    )
+    assert res_synth["is_synthetic"] is True
+    assert res_synth["ai_probability"] >= 56
+    assert res_synth["verdict_score"] == res_synth["ai_probability"]
+
+    assert _is_nonlexical_asr_hallucination(".") is True
+    assert _is_nonlexical_asr_hallucination("Hvað er það?") is True
+    assert _is_nonlexical_asr_hallucination("Hvað er þetta?") is True
+    assert _is_nonlexical_asr_hallucination("[cough]") is True
+    assert _is_nonlexical_asr_hallucination("Cough, cough, cough, cough.") is True
+    assert _is_nonlexical_asr_hallucination("Yes, let us review the patch.") is False
+
+
+def test_meeting_siren_exclusion_and_clapping_merge(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from soniccaption.services.sound_cnn import detect_sound_events
+    from soniccaption.audio.io import load_audio
+    from app.main import app
+
+    sr = 16000
+    t = np.linspace(0.0, 2.5, int(sr * 2.5), endpoint=False, dtype=np.float32)
+    siren = (0.25 * np.sin(2.0 * np.pi * np.cumsum(700.0 + 250.0 * np.sin(2.0 * np.pi * 1.5 * t)) / sr)).astype(np.float32)
+    # Direct exclude_labels drops siren cleanly while preserving backward compatibility by default
+    evs_ex = detect_sound_events(siren, sr, threshold=0.30, silence_rms=0.012, ignore_ambient=True, exclude_labels={"siren"})
+    assert all(e["label"] != "siren" for e in evs_ex)
+
+    # Remapping footsteps / desk_banging merges percussive hits into clapping while keeping wood knocks as desk_tapping
+    import os
+    if os.path.exists("test_audio/esc50_fold5_footsteps.wav") and os.path.exists("test_audio/esc50_fold5_door_wood_knock.wav"):
+        foot = load_audio("test_audio/esc50_fold5_footsteps.wav", target_sr=16000, to_mono=True, normalize_peak=False).samples
+        ev_foot = detect_sound_events(
+            foot, sr, threshold=0.55, silence_rms=0.004, ignore_ambient=True,
+            exclude_labels={"siren"}, label_remap={"footsteps": "clapping", "desk_banging": "clapping"}, meeting_percussive_rules=True
+        )
+        assert any(e["label"] == "clapping" for e in ev_foot)
+
+        knock = load_audio("test_audio/esc50_fold5_door_wood_knock.wav", target_sr=16000, to_mono=True, normalize_peak=False).samples
+        ev_knock = detect_sound_events(
+            knock, sr, threshold=0.55, silence_rms=0.004, ignore_ambient=True,
+            exclude_labels={"siren"}, label_remap={"footsteps": "clapping", "desk_banging": "clapping"}, meeting_percussive_rules=True
+        )
+        assert any(e["label"] == "desk_tapping" for e in ev_knock)
+
+    # End-to-end /api/v1/watch/chunk must also never emit siren alerts
+    import io, soundfile as sf
+    buf = io.BytesIO()
+    sf.write(buf, siren, sr, format="WAV", subtype="PCM_16")
+    monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "siren_excl.db"))
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    c = TestClient(app)
+    res = c.post("/api/v1/watch/chunk", files={"file": ("siren.wav", buf.getvalue(), "audio/wav")}, data={"denoise": "false"}).json()
+    assert all(e["label"] != "siren" for e in res["events"])
+    assert res["urgent_alert"] is None

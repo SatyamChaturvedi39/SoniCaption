@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -94,8 +95,84 @@ except Exception as exc:  # pragma: no cover
 
 
 ALLOWED_AUDIO_EXTS = {".wav", ".webm", ".ogg", ".mp3", ".m4a", ".flac"}
+DEFAULT_ASR_LANGUAGE = (os.environ.get("SONICCAPTION_ASR_LANGUAGE", "en") or "en").strip()
+MEETING_EXCLUDE_LABELS = {"siren"}
+MEETING_LABEL_REMAP = {"footsteps": "clapping", "desk_banging": "clapping"}
 AUDIO_STORE_DIR = BASE_DIR / "data" / "audio"
 LAST_AUDIO_CONTEXT: Dict[str, Any] = {}
+
+_HALLUCINATION_PHRASES = {
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "bye",
+    "you",
+    "hmm",
+    "hm",
+    "uh",
+    "um",
+    "ah",
+    "ahem",
+    "cough",
+    "coughs",
+    "coughing",
+    "subtitles by",
+    "amara org",
+}
+
+
+_SOUND_ONOMATOPOEIA = {
+    "cough",
+    "coughs",
+    "coughing",
+    "sneeze",
+    "sneezes",
+    "sneezing",
+    "clap",
+    "claps",
+    "clapping",
+    "knock",
+    "laugh",
+    "giggle",
+    "sigh",
+    "ahem",
+    "hmm",
+    "hm",
+    "uh",
+    "um",
+    "ah",
+    "haha",
+    "hahaha",
+}
+
+
+def _is_nonlexical_asr_hallucination(text: str) -> bool:
+    """Reject punctuation-only outputs, cough interjections, and foreign Whisper noise hallucinations."""
+    raw = str(text or "").strip()
+    if not raw:
+        return True
+    # Strip bracketed sound descriptions like [cough] or (coughing)
+    stripped = re.sub(r"[\[\(\*][^\[\(\*]{1,32}[\]\)\*]", "", raw).strip()
+    alpha_tokens = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", stripped)
+    if not alpha_tokens:
+        return True
+    if all(tok.lower() in _SOUND_ONOMATOPOEIA for tok in alpha_tokens):
+        return True
+    # Reject non-English script leakage (e.g. Icelandic 'Hvað er það?') when English ASR is pinned
+    if DEFAULT_ASR_LANGUAGE.lower().startswith("en"):
+        cleaned_punct = re.sub(r"[\u2018\u2019\u201c\u201d\u2013\u2014\u2026]", "", raw)
+        if any(ord(ch) > 127 and ch.isalpha() for ch in cleaned_punct):
+            return True
+    norm = " ".join(alpha_tokens).lower()
+    if norm in _HALLUCINATION_PHRASES:
+        return True
+    if len(norm) <= 1:
+        return True
+    return False
+
+
+def _filter_asr_segments(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [seg for seg in (segments or []) if not _is_nonlexical_asr_hallucination(seg.get("text", ""))]
 
 
 def _session_audio_path(session_id: int) -> Path:
@@ -118,7 +195,7 @@ def _save_session_audio(session_id: int, samples: np.ndarray, sr: int = 16000) -
 app = FastAPI(
     title="SonicCaption API",
     version="0.4.0",
-    description="Acoustic-Aware Multimodal Audio Studio: Spectral Enhancement, VAD, Whisper ASR, 10-Class ResNet-18, Pitch Diarization, Labs & AI Copilot.",
+    description="Acoustic-Aware Multimodal Audio Studio: Spectral Enhancement, VAD, Whisper ASR, 10-Class Meeting ResNet-18, Pitch Diarization, Labs & AI Copilot.",
 )
 
 app.add_middleware(
@@ -299,8 +376,8 @@ def _transcribe_with_vad_fallback(
         return [], "silero-vad-none", None, ["No speech detected above ambient noise floor."]
     warnings: List[str] = []
     try:
-        asr = transcribe_audio(wav_path)
-        return asr["segments"], asr["provider"], asr.get("language"), list(asr.get("warnings", []))
+        asr = transcribe_audio(wav_path, language=DEFAULT_ASR_LANGUAGE)
+        return _filter_asr_segments(asr["segments"]), asr["provider"], asr.get("language") or DEFAULT_ASR_LANGUAGE, list(asr.get("warnings", []))
     except ASRError as exc:
         warnings.append(f"Whisper ASR unavailable ({exc}); showing Silero VAD speech intervals.")
         segs = [
@@ -375,6 +452,9 @@ def _run_multimodal_core(
         ignore_ambient=True,
         baseline_rms=room_baseline,
         model_source=model_source,
+        exclude_labels=MEETING_EXCLUDE_LABELS,
+        label_remap=MEETING_LABEL_REMAP,
+        meeting_percussive_rules=True,
     )
     cnn_time_ms = round((time.perf_counter() - t_cnn) * 1000, 1)
 
@@ -384,7 +464,14 @@ def _run_multimodal_core(
         vad_segments=vad_segments,
         config=FusionConfig(
             event_threshold=0.62,
-            class_thresholds={"laughing": 0.85, "dog": 0.80, "glass_breaking": 0.85, "sneezing": 0.85},
+            class_thresholds={
+                "laughing": 0.85,
+                "giggling": 0.82,
+                "scoffing": 0.82,
+                "dog": 0.80,
+                "glass_breaking": 0.85,
+                "sneezing": 0.85,
+            },
             overlap_policy="suppress",
             speech_overlap_ratio=0.28,
             duration=duration,
@@ -693,14 +780,17 @@ async def authenticate_voice_clip(
     try:
         wav_path, cleanup_paths = _write_temp_wav(data, ext)
         audio_data = load_audio(wav_path, target_sr=16000, to_mono=True, normalize_peak=False)
-        samples = audio_data.samples
-        # Only denoise when genuine stationary background noise is high (>= 0.018 RMS)
-        # so clean speech retains true pause-floor & upper-band vocoder biomarkers.
+        raw_samples = audio_data.samples
+        vad_intervals = None
+        # Keep raw samples intact for organic breath/glottal forensics; only use denoised audio
+        # to isolate speech intervals when background room noise is substantial.
         if denoise:
-            den = spectral_subtraction_denoise(samples, sr=16000)
+            den = spectral_subtraction_denoise(raw_samples, sr=16000)
             if float(den.get("noise_floor_rms", 0.0)) >= 0.018:
-                samples = den["denoised"]
-        res = detect_synthetic_voice(samples, sr=16000)
+                cand_vad = detect_speech(den["denoised"], 16000, min_segment_rms=0.002)
+                if cand_vad:
+                    vad_intervals = cand_vad
+        res = detect_synthetic_voice(raw_samples, sr=16000, speech_intervals=vad_intervals)
         res["filename"] = file.filename
         res["duration"] = round(float(audio_data.duration), 2)
         return res
@@ -835,6 +925,7 @@ async def watch_ambient_chunk(
     baseline_rms: float = Form(0.0),
     model_source: str = Form("resnet"),
     transcribe_speech: bool = Form(False),
+    context_prompt: str = Form(""),
 ):
     """Low-latency meeting stream handler for Live Meeting Radar (sound cues + optional live ASR/prosody)."""
     if not HAS_LIVE_MODEL:
@@ -853,62 +944,92 @@ async def watch_ambient_chunk(
         den_info = spectral_subtraction_denoise(samples, sr=16000) if denoise else {"denoised": samples, "snr_gain_db": 0.0}
         active = den_info["denoised"]
 
-        rms = float(np.sqrt(np.mean(active ** 2))) if active.size else 0.0
+        noise_floor = float(den_info.get("noise_floor_rms", 0.0))
+        sample_p95 = float(np.percentile(np.abs(samples), 95)) if samples.size else 0.0
+        has_stationary_noise = baseline_rms >= 0.015 or (noise_floor >= 0.020 and sample_p95 < noise_floor * 4.5)
+        asr_audio = active if (denoise and has_stationary_noise) else samples
+        sound_input = active if (denoise and has_stationary_noise) else samples
+
+        rms = float(np.sqrt(np.mean(asr_audio ** 2))) if asr_audio.size else 0.0
         rms_db = round(float(20.0 * np.log10(max(rms, 1e-6))), 1)
         vad_floor = max(0.002, baseline_rms * 1.05) if baseline_rms > 0 else 0.002
-        vad_segs = detect_speech(active, 16000, min_segment_rms=vad_floor)
-        raw_events = detect_sound_events(
-            active,
-            16000,
-            window_s=2.0,
-            hop_s=0.5,
-            threshold=0.65,
-            silence_rms=0.014,
-            ignore_ambient=True,
-            baseline_rms=baseline_rms,
-            model_source=model_source,
-        )
-        # ESC-50 lacks a speech class: suppress event labels triggered by the user talking
-        from soniccaption.timeline.fusion import WORKPLACE_CUES
-        events = []
-        for ev in raw_events:
-            if _covered(ev["start"], ev["end"], vad_segs) < 0.30:
-                ev["workplace_cue"] = WORKPLACE_CUES.get(ev["label"], ev["label"])
-                events.append(ev)
-
+        vad_segs = detect_speech(asr_audio, 16000, min_segment_rms=vad_floor)
         speech_chunks: List[Dict[str, Any]] = []
         if transcribe_speech and vad_segs:
             import soundfile as sf
             asr_wav = wav_path
-            if denoise:
+            peak_amp = float(np.max(np.abs(asr_audio))) if asr_audio.size else 0.0
+            gain = min(3.5, 0.35 / peak_amp) if 0.005 < peak_amp < 0.14 else 1.0
+            if (denoise and has_stationary_noise) or gain > 1.05:
                 fd_c, asr_wav = tempfile.mkstemp(suffix=".wav")
                 os.close(fd_c)
                 cleanup_paths.append(asr_wav)
-                sf.write(asr_wav, active, 16000, subtype="PCM_16")
+                sf.write(asr_wav, np.clip(asr_audio * gain, -0.98, 0.98), 16000, subtype="PCM_16")
             try:
-                asr_res = transcribe_audio(asr_wav)
-                sent_segs = split_sentences_with_words(asr_res.get("segments", []))
-                speech_chunks = analyze_segment_prosody(active, sent_segs, sr=16000)
+                asr_res = transcribe_audio(asr_wav, language=DEFAULT_ASR_LANGUAGE, prompt=context_prompt or None)
+                clean_segs = _filter_asr_segments(asr_res.get("segments", []))
+                sent_segs = split_sentences_with_words(clean_segs)
+                speech_chunks = analyze_segment_prosody(asr_audio, sent_segs, sr=16000)
             except ASRError:
                 speech_chunks = []
 
-        urgent_alert = None
-        for ev in events:
-            key = agent_service.canonical_sound_key(ev["label"])
-            if key in agent_service.URGENT_SOUNDS and float(ev["confidence"]) >= 0.72:
-                sev, desc = agent_service.URGENT_SOUNDS[key]
-                urgent_alert = session_store.log_alert(
-                    event_label=ev["label"],
-                    confidence=float(ev["confidence"]),
-                    severity=sev,
-                    snippet_text=f"{desc} (Live Meeting Radar)",
-                )
-                break
+        raw_events = detect_sound_events(
+            sound_input,
+            16000,
+            window_s=2.0,
+            hop_s=0.35,
+            threshold=0.58,
+            silence_rms=0.004,
+            ignore_ambient=True,
+            baseline_rms=baseline_rms,
+            model_source=model_source,
+            exclude_labels=MEETING_EXCLUDE_LABELS,
+            label_remap=MEETING_LABEL_REMAP,
+            meeting_percussive_rules=True,
+        )
+        # Expand real spoken word spans slightly (+-0.35s) so trailing vowel/breath energy
+        # during active sentences never leaks spurious ambient sound cards into Live Transcript.
+        from soniccaption.timeline.fusion import WORKPLACE_CUES, _overlap
+        if transcribe_speech:
+            lexical_spans = [
+                {"start": max(0.0, float(sc.get("start", 0.0)) - 0.35), "end": float(sc.get("end", 0.0)) + 0.35}
+                for sc in speech_chunks
+                if len(re.findall(r"[A-Za-z]+", str(sc.get("text", "")))) >= 2
+            ]
+        else:
+            lexical_spans = vad_segs
 
+        has_active_words = len(speech_chunks) > 0 and len(lexical_spans) > 0
+        distinct_meeting_cues = {
+            "coughing", "laughing", "giggling", "sneezing", "scoffing",
+            "clapping", "door_wood_knock", "desk_tapping",
+            "keyboard_typing", "glass_breaking",
+        }
+        filtered_events = []
+        for ev in raw_events:
+            overlap = _covered(ev["start"], ev["end"], lexical_spans)
+            is_distinct_cue = ev["label"] in distinct_meeting_cues and float(ev["confidence"]) >= 0.62
+            if has_active_words:
+                if overlap < 0.12 and float(ev["confidence"]) >= 0.78:
+                    ev["workplace_cue"] = WORKPLACE_CUES.get(ev["label"], ev["label"])
+                    filtered_events.append(ev)
+            elif overlap < 0.35 or (is_distinct_cue and not lexical_spans):
+                ev["workplace_cue"] = WORKPLACE_CUES.get(ev["label"], ev["label"])
+                filtered_events.append(ev)
+
+        events: List[Dict[str, Any]] = []
+        for ev in sorted(filtered_events, key=lambda x: -float(x["confidence"])):
+            dur = max(1e-6, min(float(ev["end"]) - float(ev["start"]), 2.0))
+            if any(_overlap(ev["start"], ev["end"], k["start"], k["end"]) / min(dur, max(1e-6, k["end"] - k["start"])) >= 0.55 for k in events):
+                continue
+            events.append(ev)
+        events.sort(key=lambda x: float(x["start"]))
+
+        urgent_alert = None
         return {
             "rms_db": rms_db,
             "noise_rms": round(rms, 5),
-            "has_speech": len(vad_segs) > 0,
+            "has_speech": (len(lexical_spans) > 0) if (transcribe_speech and events) else (len(vad_segs) > 0),
             "speech_chunks": speech_chunks,
             "events": events,
             "urgent_alert": urgent_alert,

@@ -17,12 +17,14 @@ import {
   HelpCircle,
   Info,
   Mic,
+  Moon,
   Play,
   Radio,
   RefreshCw,
   Search,
   ShieldCheck,
   Square,
+  Sun,
   Trash2,
   Upload,
   X,
@@ -51,7 +53,7 @@ const STAGES = [
   'Running Spectral Subtraction DSP...',
   'Detecting speech boundaries (Silero VAD)...',
   'Transcribing speech, prosody & speakers (VQ)...',
-  'Classifying 10 environmental sound classes...',
+  'Classifying 10 workplace meeting sound classes...',
   'Decoding scene/prosody HMMs & DTW matches...',
 ]
 
@@ -77,6 +79,20 @@ export default function App() {
   const [seekTo, setSeekTo] = useState<{ time: number; seq: number } | null>(null)
   const [showSpecs, setShowSpecs] = useState(false)
   const [drag, setDrag] = useState(false)
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('soniccaption_theme') === 'dark' ? 'dark' : 'light'
+    } catch {
+      return 'light'
+    }
+  })
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    try {
+      localStorage.setItem('soniccaption_theme', theme)
+    } catch { /* ignore */ }
+  }, [theme])
 
   const mediaRecorder = useRef<MediaRecorder | null>(null)
   const chunks = useRef<BlobPart[]>([])
@@ -309,6 +325,16 @@ export default function App() {
               </span>
             )}
             <span className="meta-line mono">{sessions.length} saved</span>
+            <button
+              type="button"
+              className="theme-toggle-btn"
+              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              aria-label="Toggle light and dark theme"
+              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            >
+              {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+            </button>
           </div>
         </header>
 
@@ -750,7 +776,7 @@ function ResultsView({
               <div>
                 <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--ink)' }}>Voice Authenticity: {voiceAuth.verdict}</div>
                 <div className="meta-line mono">
-                  Score {voiceAuth.authenticity_score}% · Jitter {voiceAuth.metrics?.jitter_percent}% · Shimmer {voiceAuth.metrics?.shimmer_db} dB
+                  {voiceAuth.is_synthetic ? `AI Probability ${voiceAuth.ai_probability ?? (100 - voiceAuth.authenticity_score)}%` : `Human Match ${voiceAuth.authenticity_score}%`} · Jitter {voiceAuth.metrics?.jitter_percent}% · Shimmer {voiceAuth.metrics?.shimmer_db} dB
                 </div>
               </div>
             </div>
@@ -875,7 +901,7 @@ function ResultsView({
           <div className="timeline">
             {filteredTimeline.map((item) => {
               const spk = item.speaker || item.label || 'Speaker 1'
-              const spkColor = spk.includes('2') ? '#6d28d9' : spk.includes('3') ? '#047857' : '#1d4ed8'
+              const spkColor = spk.includes('2') ? 'var(--violet)' : spk.includes('3') ? 'var(--signal)' : 'var(--primary)'
               const isPlayingRow = Boolean(audioUrl && playTime > 0 && playTime >= item.start && playTime <= item.end)
               const empClass = item.emphasis_tag === 'Urgent' ? 'danger' : item.emphasis_tag === 'Emphatic' ? 'warn' : item.emphasis_tag === 'Assertive' ? 'accent' : ''
               return (

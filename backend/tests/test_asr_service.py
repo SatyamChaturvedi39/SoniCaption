@@ -129,3 +129,23 @@ def test_missing_or_corrupt_file(tmp_path, monkeypatch):
 def test_invalid_provider_name(wav):
     with pytest.raises(ValueError):
         asr.transcribe_audio(wav, provider="openai")
+
+
+def test_prompt_forwarding_and_hallucination_segment_filter(wav, monkeypatch):
+    calls = []
+    noisy_json = {
+        "text": "Abro, leggeir still a. Concorde returned to its place.",
+        "language": "en",
+        "segments": [
+            {"start": 0.0, "end": 1.4, "text": " Abro, leggeir still a.", "avg_logprob": -1.52, "no_speech_prob": 0.45},
+            {"start": 1.5, "end": 2.9, "text": " Concorde returned to its place.", "avg_logprob": -0.21, "no_speech_prob": 0.01},
+        ],
+        "words": [{"word": "Concorde", "start": 1.5, "end": 2.0}, {"word": "returned.", "start": 2.0, "end": 2.9}],
+    }
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr("requests.post", lambda url, **kw: calls.append(kw) or FakeResponse(200, noisy_json))
+    out = asr.transcribe_audio(wav, language="en", prompt="Let us continue reviewing.")
+    check_contract(out)
+    assert dict(calls[0]["data"]).get("prompt") == "Let us continue reviewing."
+    assert len(out["segments"]) == 1
+    assert out["text"] == "Concorde returned to its place."

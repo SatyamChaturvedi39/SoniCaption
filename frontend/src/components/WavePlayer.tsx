@@ -11,9 +11,23 @@ type Props = {
 
 const fmt = (s: number) => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toFixed(1).padStart(4, '0')}`
 
+function useDarkTheme(): boolean {
+  const [isDark, setIsDark] = useState(() =>
+    typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'
+  )
+  useEffect(() => {
+    const el = document.documentElement
+    const obs = new MutationObserver(() => setIsDark(el.getAttribute('data-theme') === 'dark'))
+    obs.observe(el, { attributes: true, attributeFilter: ['data-theme'] })
+    return () => obs.disconnect()
+  }, [])
+  return isDark
+}
+
 export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WaveSurfer | null>(null)
+  const isDark = useDarkTheme()
   const [playing, setPlaying] = useState(false)
   const [current, setCurrent] = useState(0)
   const [duration, setDuration] = useState(0)
@@ -22,9 +36,9 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
     if (!containerRef.current || !audioUrl) return
     const ws = WaveSurfer.create({
       container: containerRef.current,
-      waveColor: '#cbd5e1',
-      progressColor: '#1d4ed8',
-      cursorColor: '#161614',
+      waveColor: isDark ? '#3c4759' : '#cbd5e1',
+      progressColor: isDark ? '#3b82f6' : '#1d4ed8',
+      cursorColor: isDark ? '#eef2f6' : '#161614',
       cursorWidth: 2,
       barWidth: 2,
       barGap: 2,
@@ -52,6 +66,16 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
       setPlaying(false)
     }
   }, [audioUrl])
+
+  useEffect(() => {
+    try {
+      wsRef.current?.setOptions({
+        waveColor: isDark ? '#3c4759' : '#cbd5e1',
+        progressColor: isDark ? '#3b82f6' : '#1d4ed8',
+        cursorColor: isDark ? '#eef2f6' : '#161614',
+      })
+    } catch { /* ignore */ }
+  }, [isDark])
 
   useEffect(() => {
     if (seekTo && wsRef.current && duration > 0) {

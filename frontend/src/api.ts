@@ -67,6 +67,7 @@ export async function sendWatchChunk(
   baselineRms = 0,
   modelSource: 'resnet' | 'hf-cnn' = 'resnet',
   transcribeSpeech = false,
+  contextPrompt = '',
 ) {
   const form = new FormData()
   form.append('file', file)
@@ -74,6 +75,7 @@ export async function sendWatchChunk(
   form.append('baseline_rms', String(baselineRms))
   form.append('model_source', modelSource)
   form.append('transcribe_speech', String(transcribeSpeech))
+  if (contextPrompt.trim()) form.append('context_prompt', contextPrompt.trim())
   return reqJson<any>('/api/v1/watch/chunk', { method: 'POST', body: form })
 }
 

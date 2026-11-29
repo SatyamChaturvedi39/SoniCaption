@@ -77,6 +77,9 @@ export type SimilarSession = {
 export type Analysis = {
   session_id?: number | null
   filename: string
+  source_type?: string
+  created_at?: string
+  has_audio?: boolean
   duration: number
   sample_rate: number
   mode: string
@@ -88,6 +91,7 @@ export type Analysis = {
   speech_segments: any[]
   sound_events: any[]
   timeline: TimelineItem[]
+  voice_authenticity?: Record<string, any>
   metrics: Record<string, any>
 }
 
@@ -96,6 +100,7 @@ export type SessionLog = {
   created_at: string
   filename: string
   source_type: string
+  has_audio?: boolean
   duration: number
   speech_source: string
   vad_speech_ratio: number
@@ -118,5 +123,6 @@ export type AgentTurnResponse = {
   new_reminders: ReminderItem[]
   new_notes?: ReminderItem[]
   matched_sessions?: { session_id: number; filename: string; summary: string }[]
+  focused_filename?: string | null
   warnings: string[]
 }

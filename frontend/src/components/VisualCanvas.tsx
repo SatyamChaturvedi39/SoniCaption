@@ -45,6 +45,7 @@ export function SpectrogramCanvas({
   matrix,
   title,
   subtitle,
+  interpretation,
   durationSec = 5,
   maxFreqHz = 8000,
   mode = 'stft',
@@ -52,6 +53,7 @@ export function SpectrogramCanvas({
   matrix: number[][]
   title?: string
   subtitle?: string
+  interpretation?: string
   durationSec?: number
   maxFreqHz?: number
   mode?: 'stft' | 'mfcc'
@@ -74,7 +76,7 @@ export function SpectrogramCanvas({
     const plotH = H - padT - padB
 
     ctx.clearRect(0, 0, W, H)
-    ctx.fillStyle = '#090b12'
+    ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, W, H)
 
     const rows = matrix.length
@@ -108,12 +110,12 @@ export function SpectrogramCanvas({
     }
 
     // Plot border
-    ctx.strokeStyle = '#23293d'
+    ctx.strokeStyle = '#cbd5e1'
     ctx.lineWidth = 1
     ctx.strokeRect(padL, padT, plotW, plotH)
 
     // Y-axis ticks
-    ctx.fillStyle = '#94a3b8'
+    ctx.fillStyle = '#475569'
     ctx.font = '10px "JetBrains Mono", monospace'
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
@@ -126,7 +128,7 @@ export function SpectrogramCanvas({
         const hz = (frac * maxFreqHz) / 1000
         ctx.fillText(hz === 0 ? '0Hz' : `${hz.toFixed(0)}k`, padL - 6, y)
         if (i > 0 && i < ySteps) {
-          ctx.strokeStyle = 'rgba(255,255,255,0.08)'
+          ctx.strokeStyle = 'rgba(255,255,255,0.12)'
           ctx.beginPath()
           ctx.moveTo(padL, y)
           ctx.lineTo(padL + plotW, y)
@@ -158,11 +160,11 @@ export function SpectrogramCanvas({
       ctx.fillStyle = mode === 'mfcc' ? mfccDivergingColor(norm) : infernoColor(norm)
       ctx.fillRect(barX, padT + yPix, barW, 1.5)
     }
-    ctx.strokeStyle = '#23293d'
+    ctx.strokeStyle = '#cbd5e1'
     ctx.strokeRect(barX, padT, barW, plotH)
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
-    ctx.fillStyle = '#94a3b8'
+    ctx.fillStyle = '#475569'
     if (mode === 'stft') {
       ctx.fillText('0dB', barX + 13, padT + 6)
       ctx.fillText('-75', barX + 13, padT + plotH - 5)
@@ -178,6 +180,11 @@ export function SpectrogramCanvas({
       {title && <div className="canvas-title" style={{ marginBottom: subtitle ? 2 : 8 }}>{title}</div>}
       {subtitle && <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>{subtitle}</div>}
       <canvas ref={ref} width={580} height={200} className="lab-canvas" />
+      {interpretation && (
+        <div className="canvas-note">
+          <b>Takeaway:</b> {interpretation}
+        </div>
+      )}
     </div>
   )
 }
@@ -188,6 +195,7 @@ export function DualLineCanvas({
   labelA = 'Raw Signal',
   labelB = 'Denoised',
   subtitle,
+  interpretation,
   mode = 'waveform',
   durationSec = 5,
   maxFreqHz = 8000,
@@ -198,6 +206,7 @@ export function DualLineCanvas({
   labelA?: string
   labelB?: string
   subtitle?: string
+  interpretation?: string
   mode?: 'waveform' | 'spectrum'
   durationSec?: number
   maxFreqHz?: number
@@ -215,13 +224,13 @@ export function DualLineCanvas({
     const H = canvas.height
     const padL = 46
     const padR = 14
-    const padT = 14
+    const padT = mode === 'spectrum' ? 32 : 14
     const padB = 24
     const plotW = W - padL - padR
     const plotH = H - padT - padB
 
     ctx.clearRect(0, 0, W, H)
-    ctx.fillStyle = '#090b12'
+    ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, W, H)
 
     const all = secondary?.length ? [...primary, ...secondary] : primary
@@ -249,14 +258,14 @@ export function DualLineCanvas({
     const yTicks = mode === 'spectrum' ? [0, -20, -40, -60] : [yMax, 0, yMin]
     for (const val of yTicks) {
       const y = mapY(val)
-      ctx.strokeStyle = val === 0 && mode === 'waveform' ? 'rgba(148,163,184,0.35)' : 'rgba(255,255,255,0.07)'
+      ctx.strokeStyle = val === 0 && mode === 'waveform' ? '#cbd5e1' : '#f1f5f9'
       ctx.setLineDash(val === 0 ? [4, 3] : [])
       ctx.beginPath()
       ctx.moveTo(padL, y)
       ctx.lineTo(padL + plotW, y)
       ctx.stroke()
       ctx.setLineDash([])
-      ctx.fillStyle = '#94a3b8'
+      ctx.fillStyle = '#475569'
       const lbl = mode === 'spectrum' ? `${val}dB` : val === 0 ? '0' : val > 0 ? `+${val.toFixed(2)}` : val.toFixed(2)
       ctx.fillText(lbl, padL - 6, y)
     }
@@ -268,12 +277,12 @@ export function DualLineCanvas({
     for (let i = 0; i <= xTicks; i++) {
       const frac = i / xTicks
       const x = padL + frac * plotW
-      ctx.strokeStyle = 'rgba(255,255,255,0.06)'
+      ctx.strokeStyle = '#f1f5f9'
       ctx.beginPath()
       ctx.moveTo(x, padT)
       ctx.lineTo(x, padT + plotH)
       ctx.stroke()
-      ctx.fillStyle = '#94a3b8'
+      ctx.fillStyle = '#475569'
       const lbl = mode === 'spectrum' ? `${((frac * maxFreqHz) / 1000).toFixed(0)}kHz` : `${(frac * durationSec).toFixed(1)}s`
       ctx.fillText(lbl, x, padT + plotH + 6)
     }
@@ -294,34 +303,43 @@ export function DualLineCanvas({
       ctx.restore()
     }
 
-    drawSeries(primary, '#f97316', mode === 'spectrum' ? 0.72 : 0.65, 1.5)
+    drawSeries(primary, '#ea580c', mode === 'spectrum' ? 0.72 : 0.7, 1.4)
     if (secondary?.length) {
-      drawSeries(secondary, '#22d3ee', 0.98, mode === 'spectrum' ? 2.2 : 1.7)
+      drawSeries(secondary, '#1d4ed8', 0.98, mode === 'spectrum' ? 2.1 : 1.7)
     }
 
-    // Formant resonance pins (F1, F2, F3) in Spectrum mode
+    // Formant resonance pins (F1, F2, F3) in Spectrum mode with clean top-margin rows
     if (mode === 'spectrum' && formantsHz.length > 0 && maxFreqHz > 0) {
+      const placedLabels: { x: number; row: number }[] = []
       formantsHz.slice(0, 3).forEach((hz, idx) => {
         if (hz <= 0 || hz > maxFreqHz) return
         const x = padL + (hz / maxFreqHz) * plotW
+        const clampedX = Math.max(padL + 28, Math.min(padL + plotW - 28, x))
+        let row = 0
+        while (placedLabels.some((p) => p.row === row && Math.abs(p.x - clampedX) < 82)) {
+          row += 1
+        }
+        placedLabels.push({ x: clampedX, row })
+        const labelY = 3 + row * 13
         ctx.save()
-        ctx.strokeStyle = 'rgba(16, 185, 129, 0.75)'
+        ctx.strokeStyle = 'rgba(4, 120, 87, 0.75)'
         ctx.setLineDash([3, 3])
         ctx.lineWidth = 1.2
         ctx.beginPath()
-        ctx.moveTo(x, padT + 14)
+        ctx.moveTo(x, padT)
         ctx.lineTo(x, padT + plotH)
         ctx.stroke()
-        ctx.fillStyle = '#10b981'
+        ctx.fillStyle = '#047857'
         ctx.font = 'bold 9.5px "JetBrains Mono", monospace'
         ctx.textAlign = 'center'
-        ctx.fillText(`F${idx + 1}:${Math.round(hz)}`, x, padT + 4)
+        ctx.textBaseline = 'top'
+        ctx.fillText(`F${idx + 1}:${Math.round(hz)}`, clampedX, labelY)
         ctx.restore()
       })
     }
 
     // Frame outline
-    ctx.strokeStyle = '#23293d'
+    ctx.strokeStyle = '#cbd5e1'
     ctx.lineWidth = 1
     ctx.strokeRect(padL, padT, plotW, plotH)
   }, [primary, secondary, mode, durationSec, maxFreqHz, formantsHz])
@@ -329,11 +347,16 @@ export function DualLineCanvas({
   return (
     <div className="canvas-frame">
       <div className="canvas-legend" style={{ marginBottom: subtitle ? 2 : 8 }}>
-        <span><i style={{ background: '#f97316' }} /> {labelA}</span>
-        {secondary?.length ? <span><i style={{ background: '#22d3ee' }} /> {labelB}</span> : null}
+        <span><i style={{ background: '#ea580c' }} /> {labelA}</span>
+        {secondary?.length ? <span><i style={{ background: '#1d4ed8' }} /> {labelB}</span> : null}
       </div>
       {subtitle && <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>{subtitle}</div>}
       <canvas ref={ref} width={580} height={185} className="lab-canvas" />
+      {interpretation && (
+        <div className="canvas-note">
+          <b>Takeaway:</b> {interpretation}
+        </div>
+      )}
     </div>
   )
 }

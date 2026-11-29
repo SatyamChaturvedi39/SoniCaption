@@ -6,11 +6,12 @@ type Props = {
   audioUrl: string
   seekTo?: { time: number; seq: number } | null
   onTimeUpdate?: (time: number) => void
+  onError?: () => void
 }
 
 const fmt = (s: number) => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).toFixed(1).padStart(4, '0')}`
 
-export function WavePlayer({ audioUrl, seekTo, onTimeUpdate }: Props) {
+export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const wsRef = useRef<WaveSurfer | null>(null)
   const [playing, setPlaying] = useState(false)
@@ -21,9 +22,9 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate }: Props) {
     if (!containerRef.current || !audioUrl) return
     const ws = WaveSurfer.create({
       container: containerRef.current,
-      waveColor: '#262f45',
-      progressColor: '#06b6d4',
-      cursorColor: '#22d3ee',
+      waveColor: '#cbd5e1',
+      progressColor: '#1d4ed8',
+      cursorColor: '#161614',
       cursorWidth: 2,
       barWidth: 2,
       barGap: 2,
@@ -31,7 +32,6 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate }: Props) {
       height: 70,
       normalize: true,
     })
-    ws.load(audioUrl)
     ws.on('ready', () => setDuration(ws.getDuration()))
     ws.on('timeupdate', (t) => {
       setCurrent(t)
@@ -40,6 +40,11 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate }: Props) {
     ws.on('play', () => setPlaying(true))
     ws.on('pause', () => setPlaying(false))
     ws.on('finish', () => setPlaying(false))
+    ws.on('error', () => {
+      setPlaying(false)
+      onError?.()
+    })
+    ws.load(audioUrl).catch(() => {})
     wsRef.current = ws
     return () => {
       ws.destroy()

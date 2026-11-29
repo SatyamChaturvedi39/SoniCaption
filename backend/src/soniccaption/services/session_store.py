@@ -125,17 +125,34 @@ def save_session(
         return int(cur.lastrowid)
 
 
-def list_sessions(search: str = "", limit: int = 50, db_path: Path | str | None = None) -> List[Dict[str, Any]]:
+def list_sessions(
+    search: str = "",
+    limit: int = 50,
+    exclude_source_types: Optional[tuple[str, ...]] = None,
+    db_path: Path | str | None = None,
+) -> List[Dict[str, Any]]:
     q = f"%{search.strip().lower()}%"
     with _db_conn(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM sessions
-            WHERE lower(filename) LIKE ? OR lower(summary) LIKE ? OR lower(timeline_json) LIKE ?
-            ORDER BY id DESC LIMIT ?
-            """,
-            (q, q, q, limit),
-        ).fetchall()
+        if exclude_source_types:
+            placeholders = ",".join("?" for _ in exclude_source_types)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM sessions
+                WHERE (lower(filename) LIKE ? OR lower(summary) LIKE ? OR lower(timeline_json) LIKE ?)
+                  AND source_type NOT IN ({placeholders})
+                ORDER BY id DESC LIMIT ?
+                """,
+                (q, q, q, *exclude_source_types, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE lower(filename) LIKE ? OR lower(summary) LIKE ? OR lower(timeline_json) LIKE ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (q, q, q, limit),
+            ).fetchall()
     out = []
     for r in rows:
         item = dict(r)
@@ -144,6 +161,28 @@ def list_sessions(search: str = "", limit: int = 50, db_path: Path | str | None 
         item["metrics"] = json.loads(item.pop("metrics_json"))
         out.append(item)
     return out
+
+
+def get_session(session_id: int, db_path: Path | str | None = None) -> Optional[Dict[str, Any]]:
+    with _db_conn(db_path) as conn:
+        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        return None
+    item = dict(row)
+    item["denoised"] = bool(item["denoised"])
+    item["timeline"] = json.loads(item.pop("timeline_json"))
+    item["metrics"] = json.loads(item.pop("metrics_json"))
+    return item
+
+
+def rename_session(session_id: int, filename: str, db_path: Path | str | None = None) -> Optional[Dict[str, Any]]:
+    clean = str(filename or "").strip()
+    if not clean:
+        return None
+    with _db_conn(db_path) as conn:
+        conn.execute("UPDATE sessions SET filename = ? WHERE id = ?", (clean, session_id))
+        conn.commit()
+    return get_session(session_id, db_path=db_path)
 
 
 def delete_session(session_id: int, db_path: Path | str | None = None) -> bool:

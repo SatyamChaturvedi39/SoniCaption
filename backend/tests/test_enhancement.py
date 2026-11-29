@@ -252,3 +252,79 @@ def test_synthetic_voice_detector():
     sil_res = detect_synthetic_voice(silence, sr=sr)
     assert sil_res["verdict"] == "Silence Detected"
     assert sil_res["authenticity_score"] == 0
+
+
+def test_sentence_splitting_abbreviations_vad_gaps_and_sound_gates():
+    from soniccaption.algorithms.enhancement import split_sentences_with_words, analyze_segment_prosody
+    from soniccaption.services.sound_cnn import _is_stationary_ambient_prediction
+
+    # Abbreviation '4 p.m.' must stay inside one sentence while >=0.45s VAD silence splits unpunctuated turns
+    vads = [
+        {"start": 0.2, "end": 3.5},
+        {"start": 5.5, "end": 10.5},
+    ]
+    unpunct_words = [
+        {"word": "concord", "start": 0.3, "end": 0.9},
+        {"word": "returned", "start": 0.95, "end": 1.6},
+        {"word": "to", "start": 1.65, "end": 1.9},
+        {"word": "tents", "start": 1.95, "end": 3.2},
+        {"word": "notwithstanding", "start": 5.6, "end": 6.4},
+        {"word": "all", "start": 6.45, "end": 6.9},
+        {"word": "difficulties", "start": 6.95, "end": 10.2},
+    ]
+    split_unpunct = split_sentences_with_words(
+        [{"start": 0.2, "end": 10.5, "text": "concord returned to tents notwithstanding all difficulties", "words": unpunct_words}],
+        vad_segments=vads,
+    )
+    assert len(split_unpunct) == 2
+
+    punct_abbrev = split_sentences_with_words(
+        [{
+            "start": 0.0,
+            "end": 4.0,
+            "text": "I will update GitHub tomorrow at 4 p.m. with the patch. Awesome.",
+            "words": [
+                {"word": "I", "start": 0.0, "end": 0.2},
+                {"word": "will", "start": 0.2, "end": 0.4},
+                {"word": "update", "start": 0.4, "end": 0.8},
+                {"word": "GitHub", "start": 0.8, "end": 1.2},
+                {"word": "tomorrow", "start": 1.2, "end": 1.6},
+                {"word": "at", "start": 1.6, "end": 1.8},
+                {"word": "4", "start": 1.8, "end": 2.0},
+                {"word": "p.m.", "start": 2.0, "end": 2.3},
+                {"word": "with", "start": 2.3, "end": 2.5},
+                {"word": "the", "start": 2.5, "end": 2.7},
+                {"word": "patch.", "start": 2.7, "end": 3.1},
+                {"word": "Awesome.", "start": 3.2, "end": 3.9},
+            ],
+        }]
+    )
+    assert len(punct_abbrev) == 2
+    assert "4 p.m. with the patch." in punct_abbrev[0]["text"]
+
+    # Octave-safe prosody: steady low-pitch tone stays statement even without '?'
+    sr = 16000
+    tone = generate_synthetic_signal("vowel_ah", duration=1.5, sr=sr, f0=135.0).samples
+    pros = analyze_segment_prosody(tone, [{"start": 0.0, "end": 1.5, "speaker": "Speaker 1", "text": "Concord returned to tents."}], sr=sr)
+    assert pros[0]["is_question"] is False
+
+    # Unpunctuated spoken questions must still flag is_question=True with non-Neutral emphasis
+    q_pros = analyze_segment_prosody(
+        tone,
+        [{"start": 0.0, "end": 1.5, "speaker": "Speaker 1", "text": "well can you actually calculate everything"}],
+        sr=sr,
+    )
+    assert q_pros[0]["is_question"] is True
+    assert q_pros[0]["emphasis_tag"] != "Neutral"
+    tag_q_pros = analyze_segment_prosody(
+        tone,
+        [{"start": 0.0, "end": 1.5, "speaker": "Speaker 1", "text": "we are deploying tomorrow, right"}],
+        sr=sr,
+    )
+    assert tag_q_pros[0]["is_question"] is True
+
+    # Sound gates: real quiet clapping & real sharp HF glass breaking pass; silent cliff glass & silent laughing fail
+    assert _is_stationary_ambient_prediction("clapping", 0.85, 0.0055, 0.011, 21.0, 0.09, 0.010, baseline_rms=0.0, sil_frac=0.65, hf_ratio=0.10) is False
+    assert _is_stationary_ambient_prediction("glass_breaking", 0.97, 0.058, 0.060, 43.0, 0.035, 0.010, baseline_rms=0.0, sil_frac=0.79, hf_ratio=0.474) is False
+    assert _is_stationary_ambient_prediction("glass_breaking", 0.90, 0.08, 0.15, 40.0, 1.0, 0.048, baseline_rms=0.002, sil_frac=0.62, hf_ratio=0.002) is True
+    assert _is_stationary_ambient_prediction("laughing", 0.92, 0.02, 0.04, 30.0, 1.0, 0.01, baseline_rms=0.002, sil_frac=0.70, hf_ratio=0.01) is True

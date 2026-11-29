@@ -90,7 +90,7 @@ function resampleLinear(samples: Float32Array, origSr: number, targetSr: number)
   return out
 }
 
-export async function blobToWavFile(blob: Blob, baseName = 'mic-recording'): Promise<File> {
+export async function blobToWavFile(blob: Blob, baseName = 'mic-recording', exactName = false): Promise<File> {
   const arrayBuf = await blob.arrayBuffer()
   const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
   const ctx = new AudioCtx()
@@ -106,6 +106,11 @@ export async function blobToWavFile(blob: Blob, baseName = 'mic-recording'): Pro
     src.start(0)
     const rendered = await offline.startRendering()
     const mono = rendered.getChannelData(0)
+    // Trim soft mouse-click switch transient at very start/end (smooth fade over 15ms/35ms)
+    const fadeInN = Math.min(Math.floor(targetSr * 0.015), Math.floor(mono.length * 0.1))
+    for (let i = 0; i < fadeInN; i++) mono[i] *= i / fadeInN
+    const fadeOutN = Math.min(Math.floor(targetSr * 0.035), Math.floor(mono.length * 0.1))
+    for (let i = 0; i < fadeOutN; i++) mono[mono.length - 1 - i] *= i / fadeOutN
     // Soft boost faint microphone signals so VAD and speech recognition receive optimal level
     let maxAbs = 0
     for (let i = 0; i < mono.length; i++) {
@@ -119,7 +124,8 @@ export async function blobToWavFile(blob: Blob, baseName = 'mic-recording'): Pro
       }
     }
     const wavBytes = encodePcm16Wav(mono, targetSr)
-    return new File([wavBytes], `${baseName}-${Date.now()}.wav`, { type: 'audio/wav' })
+    const outName = exactName ? (baseName.endsWith('.wav') ? baseName : `${baseName}.wav`) : `${baseName}-${Date.now()}.wav`
+    return new File([wavBytes], outName, { type: 'audio/wav' })
   } finally {
     await ctx.close().catch(() => {})
   }

@@ -199,6 +199,49 @@ def _extract_active_lpc_and_spectral(speech_segments: List[np.ndarray], sr: int)
     return flatness, kurtosis, hf_ratio, lpc_status, hf_status
 
 
+def _extract_vocoder_flatness_and_floor(x_norm: np.ndarray, speech_segments: List[np.ndarray], sr: int) -> Tuple[float, float, float, str]:
+    """
+    Measure neural-vocoder upper-band harmonic gridding (5.5-7.8 kHz spectral flatness)
+    and inter-word pause sterility (quietest 5% frame RMS + near-zero silence fraction).
+    """
+    frames_all, _ = frame_signal(x_norm, frame_length=400, hop_length=160, window_type="hanning")
+    if len(frames_all) == 0:
+        return 0.3, 0.005, 0.0, "Unknown"
+    rms_all = np.sqrt(np.mean(frames_all ** 2, axis=1) + 1e-12)
+    q05_rms = round(float(np.percentile(rms_all, 5)), 6)
+    silent_frac = round(float(np.mean(np.abs(x_norm) < 2e-4)), 3)
+
+    speech_cat = np.concatenate(speech_segments) if speech_segments else x_norm
+    sp_frames, _ = frame_signal(speech_cat, frame_length=400, hop_length=160, window_type="hanning")
+    if len(sp_frames) == 0:
+        return 0.3, q05_rms, silent_frac, "Insufficient Speech"
+
+    sp_rms = np.sqrt(np.mean(sp_frames ** 2, axis=1) + 1e-12)
+    act_frames = sp_frames[sp_rms >= max(0.01, 0.15 * float(np.max(sp_rms)))]
+    if len(act_frames) == 0:
+        act_frames = sp_frames
+
+    win = np.hanning(400).astype(np.float32)
+    spec_pow = np.abs(np.fft.rfft(act_frames * win[None, :], n=512, axis=1)) ** 2 + 1e-12
+    freqs = np.fft.rfftfreq(512, 1.0 / sr)
+    hi_mask = (freqs >= 5500.0) & (freqs <= min(7800.0, sr * 0.49))
+    hi_band = spec_pow[:, hi_mask]
+    if hi_band.size == 0:
+        hi_sfm = 0.25
+    else:
+        geo = np.exp(np.mean(np.log(hi_band), axis=1))
+        arith = np.mean(hi_band, axis=1)
+        hi_sfm = round(float(np.median(geo / np.maximum(arith, 1e-12))), 3)
+
+    if hi_sfm <= 0.14:
+        vocoder_status = "Structured Vocoder Grid (Synthetic Signal)"
+    elif q05_rms < 0.00025 and silent_frac >= 0.06:
+        vocoder_status = "Digital Zero Inter-Word Gaps (TTS)"
+    else:
+        vocoder_status = "Organic Upper-Band Turbulence"
+    return hi_sfm, q05_rms, silent_frac, vocoder_status
+
+
 def detect_synthetic_voice(
     samples: np.ndarray,
     sr: int = 16000,
@@ -256,6 +299,7 @@ def detect_synthetic_voice(
 
     jitter_pct, shimmer_db, mean_f0, pitch_std, jitter_status, shimmer_status = _extract_voiced_metrics(speech_chunks, sr)
     flatness, kurtosis, hf_ratio, lpc_status, hf_status = _extract_active_lpc_and_spectral(speech_chunks, sr)
+    hi_sfm, q05_rms, silent_frac, vocoder_status = _extract_vocoder_flatness_and_floor(x_norm, speech_chunks, sr)
 
     if jitter_pct == 0.0 and shimmer_db == 0.0:
         return {
@@ -274,45 +318,62 @@ def detect_synthetic_voice(
                 "lpc_residual_flatness": flatness,
                 "lpc_status": lpc_status,
                 "hf_ratio": hf_ratio,
-                "hf_status": hf_status,
+                "hf_status": vocoder_status,
+                "hi_band_flatness": hi_sfm,
+                "pause_floor_rms": q05_rms,
                 "mean_f0_hz": mean_f0,
             },
         }
 
-    # Conservative forensic calibration: preserve human authenticity unless clear synthetic patterns co-occur
-    score = 72.0
+    # Calibrated forensic scoring combining glottal variability + neural vocoder spectral artifacts
+    score = 68.0
 
-    # Pitch micro-jitter
-    if 0.22 <= jitter_pct <= 4.0:
-        score += 12.0
-    elif jitter_pct < 0.12:
-        score -= 28.0
-    elif jitter_pct < 0.22:
-        score -= 18.0
+    # 1. Pitch micro-jitter
+    if 0.25 <= jitter_pct <= 4.0:
+        score += 10.0
+    elif jitter_pct < 0.14:
+        score -= 34.0
+    elif jitter_pct < 0.25:
+        score -= 16.0
     elif jitter_pct > 5.0:
         score -= 6.0
 
-    # Amplitude shimmer
-    if 0.35 <= shimmer_db <= 4.5:
-        score += 10.0
-    elif shimmer_db < 0.30:
-        score -= 22.0
+    if jitter_pct < 0.08 and pitch_std < 4.0 and mean_f0 > 0:
+        score -= 16.0
 
-    # LPC excitation kurtosis
+    # 2. Amplitude shimmer
+    if 0.35 <= shimmer_db <= 4.5:
+        score += 8.0
+    elif shimmer_db < 0.30:
+        score -= 20.0
+
+    # 3. LPC excitation kurtosis
     if kurtosis >= 1.8:
-        score += 6.0
+        score += 4.0
     elif kurtosis < 0.7:
         score -= 14.0
 
-    # High-band vocoder rolloff
-    if hf_ratio <= 0.0008:
-        score -= 12.0
-    else:
-        score += 4.0
+    # 4. Active-speech upper-band spectral flatness (detects neural vocoder gridding vs human aspiration)
+    if hi_sfm <= 0.13:
+        score -= 34.0
+    elif hi_sfm <= 0.17:
+        score -= 16.0
+    elif hi_sfm >= 0.22:
+        score += 8.0
 
-    # Prosodic phrase inflection check
+    # 5. Digital silence / sterile breath floor (TTS gaps < 0.00025 RMS vs real microphone noise floor)
+    if q05_rms < 0.00020 and silent_frac >= 0.05:
+        score -= 28.0
+    elif q05_rms < 0.00045 and silent_frac >= 0.08:
+        score -= 16.0
+    elif q05_rms >= 0.00080:
+        score += 6.0
+
+    # 6. High-band cutoff + monotone pitch
+    if hf_ratio <= 0.0008 and hi_sfm <= 0.18:
+        score -= 8.0
     if pitch_std < 3.0 and mean_f0 > 0:
-        score -= 14.0  # monotone robotic pitch
+        score -= 12.0
 
     auth_score = int(np.clip(round(score), 5, 98))
 
@@ -321,24 +382,24 @@ def detect_synthetic_voice(
         is_synthetic = False
         risk_level = "low"
         summary = (
-            f"Vocal biomarkers align with a natural human vocal tract: natural micro-pitch tremor "
-            f"(jitter {jitter_pct}%), organic energy shimmer ({shimmer_db} dB), and impulsive LPC glottal structure."
+            f"Vocal biomarkers align with a natural human vocal tract: organic pitch tremor (jitter {jitter_pct}%), "
+            f"natural energy dynamics (shimmer {shimmer_db} dB), and broadband aspiration ({hi_sfm:.3f} upper-band flatness)."
         )
     elif auth_score <= 44:
         verdict = "Likely AI-Generated / Synthetic"
         is_synthetic = True
         risk_level = "high"
         summary = (
-            f"Detected synthetic speech characteristics: oversmoothed pitch contour (jitter {jitter_pct}%), "
-            f"uniform cycle energy ({shimmer_db} dB), or bandlimited neural vocoder spectrum."
+            f"Detected neural vocoder synthesis artifacts: upper-band spectral flatness {hi_sfm:.3f} ({vocoder_status}), "
+            f"inter-word digital silence floor ({q05_rms:.5f} RMS), or smoothed pitch dynamics ({jitter_pct}% jitter)."
         )
     else:
         verdict = "Borderline / Mixed Biomarkers"
         is_synthetic = False
         risk_level = "medium"
         summary = (
-            f"Acoustic biomarkers are inconclusive ({auth_score}% human similarity; jitter {jitter_pct}%, shimmer {shimmer_db} dB). "
-            f"Heavy audio compression or noise filtering can mask natural glottal micro-tremor."
+            f"Acoustic biomarkers are mixed ({auth_score}% human similarity; jitter {jitter_pct}%, shimmer {shimmer_db} dB, "
+            f"upper flatness {hi_sfm:.3f}). Heavy codec compression or denoising can obscure subtle glottal texture."
         )
 
     return {
@@ -357,7 +418,9 @@ def detect_synthetic_voice(
             "lpc_residual_flatness": flatness,
             "lpc_status": lpc_status,
             "hf_ratio": hf_ratio,
-            "hf_status": hf_status,
+            "hf_status": vocoder_status,
+            "hi_band_flatness": hi_sfm,
+            "pause_floor_rms": q05_rms,
             "mean_f0_hz": mean_f0,
         },
     }

@@ -191,11 +191,11 @@ def classify_audio_window(audio: np.ndarray, sample_rate: int, model: SoundModel
     return [{"label": m.labels[i], "score": round(float(p[i]), 4)} for i in np.argsort(-p)]
 
 
-def _window_acoustics(seg: np.ndarray) -> tuple[float, float, float, float]:
-    """Compute (rms, p95_frame_rms, dynamic_range_db, spectral_flatness) for ambient/fan filtering."""
+def _window_acoustics(seg: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    """Compute (rms, p95_rms, dynamic_range_db, sfm, silence_frac, hf_ratio) for smart event validation."""
     rms = float(np.sqrt(np.mean(seg ** 2))) if seg.size else 0.0
     if seg.size < 400:
-        return rms, rms, 0.0, 1.0
+        return rms, rms, 0.0, 1.0, 1.0, 0.0
     frame_len, hop = 400, 160
     n_frames = 1 + (seg.size - frame_len) // hop
     idx = np.arange(frame_len)[None, :] + (np.arange(n_frames) * hop)[:, None]
@@ -204,13 +204,22 @@ def _window_acoustics(seg: np.ndarray) -> tuple[float, float, float, float]:
     p15 = float(np.percentile(f_rms, 15))
     p95 = float(np.percentile(f_rms, 95))
     dyn_db = float(20.0 * np.log10((p95 + 1e-9) / (p15 + 1e-9)))
+    sil_frac = float(np.mean(f_rms < 0.004))
+
     win = np.hanning(frame_len).astype(np.float32)
     spec_pow = np.abs(np.fft.rfft(frames * win[None, :], n=512, axis=1)) ** 2 + 1e-12
-    spec_pow = spec_pow[:, 3:]  # ignore sub-90 Hz fan motor/AC rumble when measuring flatness
-    geo_mean = np.exp(np.mean(np.log(spec_pow), axis=1))
-    arith_mean = np.mean(spec_pow, axis=1)
+    freqs = np.fft.rfftfreq(512, 1.0 / 16000)
+    active_rows = f_rms >= max(0.003, 0.25 * p95)
+    active_spec = spec_pow[active_rows] if np.any(active_rows) else spec_pow
+
+    hi_mask = freqs >= 3000.0
+    hf_ratio = float(np.median(np.sum(active_spec[:, hi_mask], axis=1) / np.maximum(np.sum(active_spec, axis=1), 1e-12)))
+
+    sub_spec = spec_pow[:, 3:]  # ignore sub-90 Hz fan motor/AC rumble when measuring flatness
+    geo_mean = np.exp(np.mean(np.log(sub_spec), axis=1))
+    arith_mean = np.mean(sub_spec, axis=1)
     sfm = float(np.median(geo_mean / np.maximum(arith_mean, 1e-12)))
-    return rms, p95, dyn_db, sfm
+    return rms, p95, dyn_db, sfm, sil_frac, hf_ratio
 
 
 def _is_stationary_ambient_prediction(
@@ -222,42 +231,56 @@ def _is_stationary_ambient_prediction(
     sfm: float,
     clip_floor_rms: float,
     baseline_rms: float = 0.0,
+    sil_frac: float = 0.0,
+    hf_ratio: float = 0.0,
 ) -> bool:
-    """Reject closed-set CNN guesses triggered by quiet room noise or steady fan airflow."""
-    rms_floor = max(0.022, 1.8 * baseline_rms)   # ~ -33.1 dB default; adapts upward to loud calibrated fans
-    peak_floor = max(0.036, 2.5 * baseline_rms)  # ~ -28.9 dB foreground peak requirement
+    """Reject closed-set CNN guesses triggered by quiet room noise, steady fan airflow, or silent edge cliffs."""
+    # Quiet standalone ESC-50 / clean clips with high dynamic impulse burst (e.g. distant clapping) need lower floor
+    if baseline_rms < 0.008 and dyn_db >= 14.0 and score >= 0.60 and label in ("clapping", "door_wood_knock", "footsteps"):
+        rms_floor = 0.004
+        peak_floor = 0.0085
+    else:
+        rms_floor = max(0.016, 1.6 * baseline_rms)
+        peak_floor = max(0.025, 2.2 * baseline_rms)
+
     if rms < rms_floor and p95_rms < peak_floor:
         return True
     eff_clip_floor = max(clip_floor_rms, baseline_rms, 1e-6)
     prom_db = float(20.0 * np.log10((p95_rms + 1e-9) / eff_clip_floor))
+
     if label == "rain":
-        # Real rain is uniformly loud and steady (low dyn_db); reject speech-modulated
-        # pause windows (dyn_db >= 5.5) or soft indoor fan/HVAC airflow.
-        is_real_downpour = (rms >= max(0.070, 2.5 * baseline_rms)) and (score >= 0.85) and (dyn_db < 5.5)
-        return not is_real_downpour
+        # Real rain is sustained and clean-floor; reject moderate indoor fan hum when calibrated fan baseline exists
+        is_clean_rain = (baseline_rms < 0.015) and (rms >= 0.045) and (score >= 0.85) and (dyn_db < 8.5)
+        is_heavy_downpour = (rms >= max(0.070, 2.5 * baseline_rms)) and (score >= 0.85) and (dyn_db < 6.0)
+        return not (is_clean_rain or is_heavy_downpour)
+
+    if label == "clapping":
+        return not (rms >= max(0.004 if baseline_rms < 0.008 and dyn_db >= 14.0 else 0.018, 1.6 * baseline_rms) and score >= 0.60 and sfm < 0.45)
+
+    if label == "glass_breaking":
+        # Genuine shattering glass carries sustained >3kHz energy and coherent bursts (not dead-silent onset cliffs)
+        if hf_ratio < 0.25 or sfm > 0.22 or p95_rms < max(0.025, 1.8 * baseline_rms):
+            return True
+
     if label == "siren":
-        # Genuine sirens are strongly tonal (low spectral flatness), unlike broadband fan noise
-        return sfm > 0.22 or p95_rms < max(0.028, 2.0 * baseline_rms)
-    # Transient / modulated classes (laughing, coughing, clapping, glass_breaking, dog, etc.)
-    is_transient = (dyn_db >= 5.2 or prom_db >= 5.2) and p95_rms >= max(0.030, 2.0 * baseline_rms)
-    is_clear_tonal_burst = sfm < 0.14 and p95_rms >= max(0.032, 1.6 * eff_clip_floor)
+        return sfm > 0.22 or p95_rms < max(0.022, 1.8 * baseline_rms)
+
+    if label in ("laughing", "coughing", "sneezing"):
+        # Vocal/cough bursts must actually occupy the window (not <0.5s speech onset bleeding out of silence)
+        if sil_frac >= 0.55 or sfm >= 0.48:
+            return True
+
+    # Transient / modulated classes
+    is_transient = (dyn_db >= 5.2 or prom_db >= 5.2) and p95_rms >= max(peak_floor, 1.8 * baseline_rms)
+    is_clear_tonal_burst = sfm < 0.14 and p95_rms >= max(peak_floor, 1.6 * eff_clip_floor)
     return not (is_transient or is_clear_tonal_burst)
 
 
 def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2.0, hop_s: float = 0.5,
-                        threshold: float = 0.5, silence_rms: float = 1e-3,
+                        threshold: float = 0.5, silence_rms: float = 0.003,
                         model: SoundModel | None = None, ignore_ambient: bool = False,
                         baseline_rms: float = 0.0, model_source: str | None = None) -> list[dict]:
-    """Slide a window over the clip and return sound events (raw: merging/fusion happens in timeline.fusion).
-
-    The default 2 s window (0.5 s hop) was chosen on the demo clip: 1 s windows gave too little context for a model
-    trained on 5 s clips, while 3-5 s windows smeared events into their neighbours.
-
-    Windows quieter than `silence_rms` are skipped because the model has no "silence" class, and predictions
-    below `threshold` are dropped because a closed-set model gives *some* label to every input.
-    When `ignore_ambient=True`, stationary room/fan noise windows are also filtered before labeling.
-    Consecutive windows with the same label are joined. Timestamps are window-level approximations.
-    """
+    """Slide a window over the clip and return sound events (raw: merging/fusion happens in timeline.fusion)."""
     m = model or load_sound_model(model_source=model_source)
     sr = m.sample_rate
     x = _mono_resampled(audio, sample_rate, sr)
@@ -273,7 +296,7 @@ def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2
     eff_silence = max(silence_rms, baseline_rms * 1.15) if ignore_ambient and baseline_rms > 0 else silence_rms
 
     events: list[dict] = []
-    for s, (rms, p95_rms, dyn_db, sfm) in zip(starts, acoustics):
+    for s, (rms, p95_rms, dyn_db, sfm, sil_frac, hf_ratio) in zip(starts, acoustics):
         seg = x[s:s + W]
         if rms < eff_silence:
             continue
@@ -281,7 +304,16 @@ def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2
         if top["score"] < threshold:
             continue
         if ignore_ambient and _is_stationary_ambient_prediction(
-            top["label"], float(top["score"]), rms, p95_rms, dyn_db, sfm, clip_floor_rms, baseline_rms=baseline_rms
+            top["label"],
+            float(top["score"]),
+            rms,
+            p95_rms,
+            dyn_db,
+            sfm,
+            clip_floor_rms,
+            baseline_rms=baseline_rms,
+            sil_frac=sil_frac,
+            hf_ratio=hf_ratio,
         ):
             continue
         st, en = round(s / sr, 2), round(min(s + W, x.size) / sr, 2)

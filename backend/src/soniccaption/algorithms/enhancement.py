@@ -8,6 +8,7 @@ Acoustic DSP & Feature Architecture:
 """
 
 from __future__ import annotations
+import re
 from typing import Any, Dict, List
 import numpy as np
 from scipy import fft as sp_fft
@@ -224,15 +225,68 @@ def estimate_pitch_contour(
     }
 
 
-def split_sentences_with_words(speech_segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+_ABBREVS = {"p.m.", "a.m.", "e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "prof.", "jr.", "sr.", "vs.", "etc.", "fig.", "no.", "u.s."}
+
+
+def _is_sentence_end_word(w_txt: str) -> bool:
+    low = w_txt.lower().strip(",;:\"'()")
+    if not low or low[-1] not in ".?!":
+        return False
+    if low in _ABBREVS:
+        return False
+    # Multi-period abbreviations like a.m. / p.m. / u.k.
+    if len(low) <= 6 and low.count(".") >= 2 and all(len(part) <= 2 for part in low.rstrip(".").split(".")):
+        return False
+    return True
+
+
+def split_sentences_with_words(
+    speech_segments: List[Dict[str, Any]],
+    pause_gap_s: float = 0.45,
+    vad_segments: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Split multi-sentence Whisper segments into clean individual sentence turns using
-    word timestamps when available, and snap segment bounds to actual spoken words.
+    Split multi-sentence or multi-turn Whisper segments into clean individual turns
+    using word-timestamp punctuation boundaries, inter-word silence pauses, and
+    Silero VAD speech-turn gaps (>= pause_gap_s) so unpunctuated multi-speaker dialogue separates cleanly.
     """
     if not speech_segments:
         return []
-    out: List[Dict[str, Any]] = []
+
+    # Step 1: When Whisper spans multiple distinct VAD turns (e.g., unpunctuated LibriSpeech dialogue),
+    # split word arrays cleanly across VAD silence boundaries first.
+    pre_segments: List[Dict[str, Any]] = []
+    vad_sorted = sorted(vad_segments or [], key=lambda v: float(v.get("start", 0.0)))
     for seg in speech_segments:
+        words = seg.get("words") or []
+        st0 = float(seg.get("start", 0.0))
+        en0 = float(seg.get("end", 0.0))
+        overlapping_vad = [v for v in vad_sorted if float(v["end"]) > st0 + 0.15 and float(v["start"]) < en0 - 0.15]
+        # Check if there is at least one genuine >= pause_gap_s VAD silence gap inside this segment
+        split_cuts = [
+            0.5 * (float(overlapping_vad[i]["end"]) + float(overlapping_vad[i + 1]["start"]))
+            for i in range(len(overlapping_vad) - 1)
+            if float(overlapping_vad[i + 1]["start"]) - float(overlapping_vad[i]["end"]) >= pause_gap_s
+        ]
+        if len(words) >= 4 and split_cuts:
+            buckets: List[List[Dict[str, Any]]] = [[] for _ in range(len(split_cuts) + 1)]
+            for w in words:
+                mid = 0.5 * (float(w.get("start", st0)) + float(w.get("end", st0)))
+                b_idx = sum(1 for c in split_cuts if mid >= c)
+                buckets[b_idx].append(w)
+            for b in buckets:
+                if not b:
+                    continue
+                bst = round(float(b[0].get("start", st0)), 3)
+                ben = round(float(b[-1].get("end", en0)), 3)
+                btxt = " ".join(str(x.get("word", "")).strip() for x in b).strip()
+                if btxt and ben > bst:
+                    pre_segments.append({**seg, "start": bst, "end": ben, "text": btxt, "words": b})
+        else:
+            pre_segments.append(seg)
+
+    out: List[Dict[str, Any]] = []
+    for seg in pre_segments:
         words = seg.get("words") or []
         text = str(seg.get("text", "")).strip()
         if not text:
@@ -242,12 +296,23 @@ def split_sentences_with_words(speech_segments: List[Dict[str, Any]]) -> List[Di
             continue
 
         cur_words: List[Dict[str, Any]] = []
-        for w in words:
+        for idx_w, w in enumerate(words):
             w_txt = str(w.get("word", "")).strip()
             if not w_txt:
                 continue
+            if cur_words:
+                prev_end = float(cur_words[-1].get("end", seg["start"]))
+                cur_start = float(w.get("start", prev_end))
+                if cur_start - prev_end >= pause_gap_s and len(cur_words) >= 2:
+                    st = round(float(cur_words[0].get("start", seg["start"])), 3)
+                    en = round(prev_end, 3)
+                    sent = " ".join(str(x.get("word", "")).strip() for x in cur_words).strip()
+                    if en > st and sent:
+                        out.append({**seg, "start": st, "end": en, "text": sent, "words": list(cur_words)})
+                    cur_words = []
+
             cur_words.append(w)
-            if w_txt[-1] in ".?!" and len(cur_words) >= 2:
+            if _is_sentence_end_word(w_txt) and len(cur_words) >= 2:
                 st = round(float(cur_words[0].get("start", seg["start"])), 3)
                 en = round(float(cur_words[-1].get("end", seg["end"])), 3)
                 sent = " ".join(str(x.get("word", "")).strip() for x in cur_words).strip()
@@ -261,17 +326,17 @@ def split_sentences_with_words(speech_segments: List[Dict[str, Any]]) -> List[Di
             sent = " ".join(str(x.get("word", "")).strip() for x in cur_words).strip()
             if en > st and sent:
                 out.append({**seg, "start": st, "end": en, "text": sent, "words": list(cur_words)})
-    return out if out else speech_segments
+    return out if out else pre_segments
 
 
 def _segment_active_timbre_and_pitch(
     chunk: np.ndarray,
     sr: int,
 ) -> tuple[np.ndarray, float, bool]:
-    """Extract L2-normalized DCT vocal-tract timbre + median voiced pitch from core active speech frames."""
+    """Extract L2-normalized vocal-tract formant DCT (c2..c16) + median voiced pitch from core active frames."""
     frames, _ = frame_signal(chunk, frame_length=400, hop_length=160, window_type="hamming")
     if len(frames) == 0:
-        return np.zeros(12, dtype=np.float32), 0.0, False
+        return np.zeros(15, dtype=np.float32), 0.0, False
 
     rms_f = compute_rms(frames)
     peak_rms = float(np.max(rms_f)) if len(rms_f) else 0.0
@@ -281,16 +346,16 @@ def _segment_active_timbre_and_pitch(
         active_frames = frames
 
     active_sig = active_frames.reshape(-1)
-    _, _, mel = compute_mel_spectrogram(active_sig, sr=sr, n_mels=20, n_fft=512, hop_length=160, frame_length=400)
+    _, _, mel = compute_mel_spectrogram(active_sig, sr=sr, n_mels=26, n_fft=512, hop_length=160, frame_length=400)
     mel_mean = np.mean(mel, axis=1)
 
     M = len(mel_mean)
-    timbre = np.zeros(12, dtype=np.float32)
+    # Skip k=1 spectral tilt so vocal-tract formant shape (k=2..16) drives speaker separation
+    timbre = np.zeros(15, dtype=np.float32)
     m_idx = np.arange(M)
-    for k in range(1, 13):
-        timbre[k - 1] = float(np.dot(np.cos(np.pi * k * (m_idx + 0.5) / float(M)), mel_mean)) * np.sqrt(2.0 / float(M))
+    for idx_k, k in enumerate(range(2, 17)):
+        timbre[idx_k] = float(np.dot(np.cos(np.pi * k * (m_idx + 0.5) / float(M)), mel_mean)) * np.sqrt(2.0 / float(M))
 
-    # L2-normalize vocal-tract spectral vector so volume changes do not shift speaker identity
     t_norm = float(np.linalg.norm(timbre))
     if t_norm > 1e-6:
         timbre = (timbre / t_norm).astype(np.float32)
@@ -302,12 +367,11 @@ def _segment_active_timbre_and_pitch(
 
 
 def _kmeans_farthest_init(feat_mat: np.ndarray, k: int, max_iter: int = 40) -> np.ndarray:
-    """Deterministic K-Means using farthest-point initialization so extreme voices anchor speakers."""
+    """Deterministic K-Means using farthest-point initialization so distinct speakers anchor centroids."""
     n = feat_mat.shape[0]
     if n <= k:
         return np.arange(n, dtype=np.int32)
 
-    # Pick initial pair maximizing pairwise squared distance
     d_mat = np.sum((feat_mat[:, None, :] - feat_mat[None, :, :]) ** 2, axis=2)
     i0, i1 = np.unravel_index(int(np.argmax(d_mat)), d_mat.shape)
     chosen = [int(i0), int(i1)]
@@ -317,10 +381,10 @@ def _kmeans_farthest_init(feat_mat: np.ndarray, k: int, max_iter: int = 40) -> n
     centroids = feat_mat[chosen].copy()
 
     labels = np.zeros(n, dtype=np.int32)
-    for _ in range(max_iter):
+    for it in range(max_iter):
         dists = np.sum((feat_mat[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
         new_labels = np.argmin(dists, axis=1).astype(np.int32)
-        if np.array_equal(new_labels, labels) and _ > 0:
+        if np.array_equal(new_labels, labels) and it > 0:
             break
         labels = new_labels
         for c in range(k):
@@ -334,11 +398,12 @@ def diarize_speakers(
     samples: np.ndarray,
     speech_segments: List[Dict[str, Any]],
     sr: int = 16000,
-    max_speakers: int = 3,
+    max_speakers: int = 4,
 ) -> List[Dict[str, Any]]:
     """
     Assign speaker labels ('Speaker 1', 'Speaker 2', ...) to speech segments using
-    active-frame L2 vocal-tract timbre + semitone F0 with deterministic farthest-point VQ.
+    two-stage clustering: anchor centroids on substantive turns (>=1.05s) so short
+    interjections do not spin off false speakers, combining c2..c16 vocal-tract timbre & semitone F0.
     """
     if not speech_segments:
         return []
@@ -349,6 +414,7 @@ def diarize_speakers(
     timbres: List[np.ndarray] = []
     f0s: List[float] = []
     has_pitch: List[bool] = []
+    durs: List[float] = []
     valid_indices: List[int] = []
 
     for idx, seg in enumerate(speech_segments):
@@ -361,6 +427,7 @@ def diarize_speakers(
         timbres.append(timbre)
         f0s.append(med_f0)
         has_pitch.append(pitched)
+        durs.append(chunk.size / float(sr))
         valid_indices.append(idx)
 
     if len(timbres) < 2:
@@ -373,11 +440,9 @@ def diarize_speakers(
         dtype=np.float32,
     )
 
-    # Balanced embedding: L2-normalized vocal-tract shape (4.0x weight) + semitone pitch (1/3.6 weight)
-    # so emphatic pitch inflection by Speaker 1 does not override vocal-tract identity.
     timbre_mat = np.vstack(timbres)
-    pitch_feat = ((semitones - float(np.median(semitones))) / 3.6)[:, None]
-    feat_mat = np.hstack([timbre_mat * 4.0, pitch_feat]).astype(np.float32)
+    pitch_feat = ((semitones - float(np.median(semitones))) / 3.2)[:, None]
+    feat_mat = np.hstack([timbre_mat * 3.5, pitch_feat]).astype(np.float32)
 
     def _cosine_dist(u: np.ndarray, v: np.ndarray) -> float:
         nu, nv = float(np.linalg.norm(u)), float(np.linalg.norm(v))
@@ -385,10 +450,18 @@ def diarize_speakers(
             return 0.0
         return float(1.0 - np.clip(np.dot(u, v) / (nu * nv), -1.0, 1.0))
 
-    best_labels = np.zeros(len(timbres), dtype=np.int32)
-    max_k = min(max_speakers, len(timbres))
+    # Stage 1: Fit speaker centroids on substantive utterances (>= 1.05s) when at least 2 exist
+    anchor_pos = [i for i, d in enumerate(durs) if d >= 1.05]
+    if len(anchor_pos) < 2:
+        anchor_pos = list(range(len(timbres)))
+    anchor_feats = feat_mat[anchor_pos]
+    anchor_timbres = timbre_mat[anchor_pos]
+    anchor_semitones = semitones[anchor_pos]
+
+    best_anchor_labels = np.zeros(len(anchor_pos), dtype=np.int32)
+    max_k = min(max_speakers, len(anchor_pos))
     for k in range(max_k, 1, -1):
-        labels = _kmeans_farthest_init(feat_mat, k=k, max_iter=40)
+        labels = _kmeans_farthest_init(anchor_feats, k=k, max_iter=40)
         used = [c for c in range(k) if np.sum(labels == c) > 0]
         if len(used) < 2:
             continue
@@ -398,18 +471,24 @@ def diarize_speakers(
                 ca, cb = used[i_a], used[i_b]
                 idx_a = np.where(labels == ca)[0]
                 idx_b = np.where(labels == cb)[0]
-                semi_diff = abs(float(np.median(semitones[idx_a])) - float(np.median(semitones[idx_b])))
-                cos_diff = _cosine_dist(np.mean(timbre_mat[idx_a], axis=0), np.mean(timbre_mat[idx_b], axis=0))
-                # Distinct speakers require genuine timbre shift, major pitch shift (>= 5.2 st), or both combined
-                is_distinct = (cos_diff >= 0.05) or (semi_diff >= 5.2) or (semi_diff >= 2.2 and cos_diff >= 0.015)
+                semi_diff = abs(float(np.median(anchor_semitones[idx_a])) - float(np.median(anchor_semitones[idx_b])))
+                cos_diff = _cosine_dist(np.mean(anchor_timbres[idx_a], axis=0), np.mean(anchor_timbres[idx_b], axis=0))
+                # Distinct speakers require clear vocal-tract shift (>=0.22), big pitch shift (>=5.0 st), or combined evidence
+                is_distinct = (cos_diff >= 0.22) or (semi_diff >= 5.0) or (semi_diff >= 2.2 and cos_diff >= 0.14)
                 if not is_distinct:
                     all_distinct = False
                     break
             if not all_distinct:
                 break
         if all_distinct:
-            best_labels = labels
+            best_anchor_labels = labels
             break
+
+    # Stage 2: Map every segment (including brief interjections < 1.05s) to closest anchor centroid
+    used_clusters = sorted({int(c) for c in best_anchor_labels})
+    centroids = np.vstack([np.mean(anchor_feats[best_anchor_labels == c], axis=0) for c in used_clusters])
+    dists_all = np.sum((feat_mat[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+    best_labels = np.array([used_clusters[int(np.argmin(row))] for row in dists_all], dtype=np.int32)
 
     assigned = ["Speaker 1"] * len(speech_segments)
     cluster_map: Dict[int, str] = {}
@@ -470,6 +549,33 @@ def find_similar_sessions_dtw(
     return matches[:top_k]
 
 
+_LEADIN_FILLER_RE = re.compile(
+    r"^(?:(?:well|so|hey|hi|hello|okay|ok|actually|wait|now|listen|excuse me|please|btw|by the way|um|uh)[,\s]+)+",
+    re.IGNORECASE,
+)
+_INTERROGATIVE_START_RE = re.compile(
+    r"^(?:can|could|would|will|shall|should|do|does|did|is|are|was|were|have|has|had|am|may|might)\s+"
+    r"(?:you|we|i|he|she|they|it|there|this|that|anyone|someone|everyone|speaker\s*\d+|the\s+\w+\s+(?:ready|open|done|working|available))\b|"
+    r"^(?:what|why|how|where|when|who|whom|whose|which)\s+"
+    r"(?:is|are|was|were|do|does|did|can|could|would|will|should|have|has|time|much|many|long|often|about)\b",
+    re.IGNORECASE,
+)
+_TAG_QUESTION_RE = re.compile(r"(?:,\s*(?:right|okay|ok|correct|no|yes|isn't it|aren't you|don't you|can't we|will you))[\s.!?]*$", re.IGNORECASE)
+
+
+def _has_interrogative_phrasing(text: str) -> bool:
+    """Detect spoken English questions even when ASR omits a trailing '?'."""
+    t = str(text or "").strip()
+    if not t:
+        return False
+    if t.endswith("?"):
+        return True
+    if _TAG_QUESTION_RE.search(t):
+        return True
+    trimmed = _LEADIN_FILLER_RE.sub("", t).strip()
+    return bool(_INTERROGATIVE_START_RE.match(trimmed))
+
+
 def analyze_segment_prosody(
     samples: np.ndarray,
     speech_segments: List[Dict[str, Any]],
@@ -496,26 +602,40 @@ def analyze_segment_prosody(
         dur = max(0.05, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
         pitch = estimate_pitch_contour(chunk, sr=sr) if chunk.size >= 480 else {"f0_hz": [], "mean_f0_hz": 0.0, "pitch_std_hz": 0.0}
         voiced = [f for f in pitch.get("f0_hz", []) if f > 0.0]
+        if len(voiced) >= 6:
+            seg_med = float(np.median(voiced))
+            stable_voiced = [f for f in voiced if 0.62 * seg_med <= f <= 1.55 * seg_med]
+            if len(stable_voiced) >= 6:
+                voiced = stable_voiced
         slope_hz = 0.0
         if len(voiced) >= 6:
             split = max(2, int(len(voiced) * 0.65))
-            slope_hz = round(float(np.mean(voiced[split:]) - np.mean(voiced[:split])), 1)
+            slope_hz = round(float(np.median(voiced[split:]) - np.median(voiced[:split])), 1)
 
         energy_ratio = round(s_rms / max(ref_rms, 1e-6), 2) if ref_rms > 0 else 1.0
         words_cnt = len(str(seg.get("text", "")).split())
         rate_wps = round(words_cnt / dur, 2) if words_cnt else 0.0
         text_str = str(seg.get("text", "")).strip()
 
-        pitch_std = float(pitch.get("pitch_std_hz", 0.0))
-        vocal_rising = slope_hz >= 10.0
+        pitch_std = float(np.std(voiced)) if voiced else float(pitch.get("pitch_std_hz", 0.0))
+        mean_f0_clean = float(np.median(voiced)) if voiced else float(pitch.get("mean_f0_hz", 0.0))
         has_q_mark = text_str.endswith("?")
-        is_question = vocal_rising or has_q_mark
+        has_q_phrase = _has_interrogative_phrasing(text_str)
+        vocal_rising = False
+        if not has_q_mark and len(voiced) >= 10:
+            q_split = max(3, int(len(voiced) * 0.75))
+            tail_rise = float(np.median(voiced[q_split:]) - np.median(voiced[:q_split]))
+            # Rising declarative question: sustained +16 Hz contour jump and +12 Hz late-tail surge
+            vocal_rising = (slope_hz >= 16.0) and (tail_rise >= 12.0)
+        elif has_q_mark:
+            vocal_rising = slope_hz >= 10.0
+        is_question = vocal_rising or has_q_mark or has_q_phrase
 
-        if vocal_rising and has_q_mark:
-            q_reason = f"Rising inflection (+{slope_hz:.1f} Hz)"
+        if vocal_rising and (has_q_mark or has_q_phrase):
+            q_reason = f"Rising inflection (+{slope_hz:.1f} Hz) + Question phrasing"
         elif vocal_rising:
             q_reason = f"Vocal rising inflection (+{slope_hz:.1f} Hz)"
-        elif has_q_mark:
+        elif has_q_mark or has_q_phrase:
             q_reason = "Question phrasing"
         else:
             q_reason = "Statement contour"
@@ -525,7 +645,7 @@ def analyze_segment_prosody(
             emphasis_tag = "Urgent"
         elif energy_ratio >= 1.22 or pitch_std >= 28.0:
             emphasis_tag = "Emphatic"
-        elif energy_ratio >= 1.08 or pitch_std >= 16.0:
+        elif energy_ratio >= 1.08 or pitch_std >= 16.0 or (is_question and energy_ratio >= 0.85):
             emphasis_tag = "Assertive"
         elif 0.0 < energy_ratio <= 0.72 and rate_wps < 2.0:
             emphasis_tag = "Hesitant"
@@ -549,7 +669,7 @@ def analyze_segment_prosody(
             "emphasis_tag": emphasis_tag,
             "is_question": is_question,
             "question_reason": q_reason,
-            "mean_f0_hz": round(float(pitch.get("mean_f0_hz", 0.0)), 1),
+            "mean_f0_hz": round(mean_f0_clean, 1),
             "pitch_slope_hz": slope_hz,
             "energy_ratio": energy_ratio,
             "speaking_rate_wps": rate_wps,

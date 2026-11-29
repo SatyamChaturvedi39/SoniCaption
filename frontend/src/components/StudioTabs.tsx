@@ -5,13 +5,17 @@ import {
   Briefcase,
   CheckCircle2,
   ClipboardCheck,
+  ExternalLink,
   FileAudio,
+  FolderOpen,
   HelpCircle,
   Mic,
+  Save,
   Send,
   ShieldAlert,
   ShieldCheck,
   Square,
+  Trash2,
   Upload,
   Volume2,
   VolumeX,
@@ -20,26 +24,40 @@ import {
 import {
   authenticateVoice,
   deriveLiveMeetingIntelligence,
+  saveLiveSession,
   sendAgentTurn,
   sendWatchChunk,
 } from '../api'
-import type { ActionItem, AlertItem, MeetingScenario } from '../types'
+import type { ActionItem, AlertItem, MeetingScenario, SessionLog } from '../types'
 import { RAW_MIC_CONSTRAINTS, blobToWavFile, startContinuousPcmMonitor } from '../utils/wavEncoder'
 import { WavePlayer } from './WavePlayer'
 
 type TurnItem = {
-  role: 'user' | 'agent'
+  role: 'user' | 'agent' | 'sys'
   text: string
   sounds?: any[]
   pitch?: number
+  focusedFile?: string | null
   matchedSessions?: { session_id: number; filename: string; summary: string }[]
 }
 
-export function AgentView() {
+export function AgentView({
+  sessions,
+  activeSessionId,
+  onSelectSessionId,
+  onOpenInStudio,
+  onDeleteSession,
+}: {
+  sessions: SessionLog[]
+  activeSessionId: number | null
+  onSelectSessionId: (id: number | null) => void
+  onOpenInStudio: (id: number) => void
+  onDeleteSession?: (id: number) => void
+}) {
   const [turns, setTurns] = useState<TurnItem[]>([
     {
       role: 'agent',
-      text: 'SonicVoice Copilot active. Ask questions about vocal emphasis, speaker delivery, or acoustic room events across your recordings.',
+      text: 'Voice Copilot ready. Pick an uploaded audio file above (or leave it on All Files) to ask questions about speakers, tasks, emphasis, questions, or room sounds.',
     },
   ])
   const [text, setText] = useState('')
@@ -51,6 +69,27 @@ export function AgentView() {
   const recRef = useRef<MediaRecorder | null>(null)
   const chunksRef = useRef<BlobPart[]>([])
   const streamRef = useRef<MediaStream | null>(null)
+  const prevSessionRef = useRef<number | null>(activeSessionId)
+  const chatEndRef = useRef<HTMLDivElement | null>(null)
+
+  const selectedSession = sessions.find((s) => s.id === activeSessionId) || null
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [turns])
+
+  useEffect(() => {
+    if (prevSessionRef.current !== activeSessionId) {
+      prevSessionRef.current = activeSessionId
+      const label = selectedSession
+        ? `#${selectedSession.id} ${selectedSession.filename}`
+        : 'All Uploaded Audio Files'
+      setTurns((prev) => [
+        ...prev,
+        { role: 'sys', text: `Switched audio file focus to: ${label}` },
+      ])
+    }
+  }, [activeSessionId, selectedSession])
 
   function speakText(msg: string) {
     if (!speakReply || !('speechSynthesis' in window)) return
@@ -64,8 +103,17 @@ export function AgentView() {
     setBusy(true)
     setErr('')
     try {
-      const history = turns.slice(-6).map((t) => ({ role: t.role, text: t.text }))
-      const res = await sendAgentTurn({ file, text: userInput, denoise, history })
+      const history = turns
+        .filter((t) => t.role !== 'sys')
+        .slice(-6)
+        .map((t) => ({ role: t.role, text: t.text }))
+      const res = await sendAgentTurn({
+        file,
+        text: userInput,
+        denoise,
+        history,
+        sessionId: activeSessionId,
+      })
       setTurns((prev) => [
         ...prev,
         {
@@ -73,11 +121,13 @@ export function AgentView() {
           text: res.transcript || userInput || '(ambient audio turn)',
           sounds: res.sound_events,
           pitch: res.pitch_stats?.mean_f0_hz,
+          focusedFile: res.focused_filename || selectedSession?.filename || null,
         },
         {
           role: 'agent',
           text: res.reply,
           sounds: res.new_notes || res.new_reminders,
+          focusedFile: res.focused_filename || selectedSession?.filename || null,
           matchedSessions: res.matched_sessions,
         },
       ])
@@ -97,7 +147,7 @@ export function AgentView() {
     }
     setErr('')
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: RAW_MIC_CONSTRAINTS })
       streamRef.current = stream
       const rec = new MediaRecorder(stream)
       recRef.current = rec
@@ -107,7 +157,7 @@ export function AgentView() {
         stream.getTracks().forEach((t) => t.stop())
         const blob = new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' })
         if (!blob.size) return
-        const wav = await blobToWavFile(blob, 'voice-turn')
+        const wav = await blobToWavFile(blob, 'Copilot Query', true)
         await submitTurn(wav)
       }
       rec.start()
@@ -119,13 +169,75 @@ export function AgentView() {
 
   useEffect(() => () => streamRef.current?.getTracks().forEach((t) => t.stop()), [])
 
+  const scenLabel = selectedSession?.metrics?.meeting_scenario?.scenario_label
+  const actionCount = (selectedSession?.metrics?.action_items || []).length
+  const cueCount = (selectedSession?.timeline || []).filter((x) => x.category === 'sound_event').length
+  const speechCount = (selectedSession?.timeline || []).filter((x) => x.category === 'speech').length
+
   return (
     <div className="content">
+      <div className="panel featured">
+        <div className="panel-header" style={{ marginBottom: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <FolderOpen size={17} color="var(--primary)" />
+            <div>
+              <div className="meta-line" style={{ fontSize: 11 }}>Audio File Context</div>
+              <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--ink)' }}>
+                {selectedSession ? `${selectedSession.filename} (#${selectedSession.id})` : 'All Saved Recordings'}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              aria-label="Select audio file for Copilot"
+              className="input-field"
+              style={{ minWidth: 260, maxWidth: 400, padding: '6px 10px' }}
+              value={activeSessionId ?? ''}
+              onChange={(e) => onSelectSessionId(e.target.value ? Number(e.target.value) : null)}
+            >
+              <option value="">All Saved Files ({sessions.length})</option>
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  #{s.id} · {s.filename} ({s.duration.toFixed(1)}s)
+                </option>
+              ))}
+            </select>
+            {selectedSession && (
+              <>
+                <button className="secondary-btn" onClick={() => onOpenInStudio(selectedSession.id)}>
+                  <ExternalLink size={13} /> Open Recording
+                </button>
+                {onDeleteSession && (
+                  <button className="danger-outline-btn" onClick={() => onDeleteSession(selectedSession.id)} aria-label={`Delete ${selectedSession.filename}`}>
+                    <Trash2 size={13} /> Delete
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+        {selectedSession ? (
+          <div className="meta-line">
+            {[
+              `${selectedSession.duration.toFixed(1)}s`,
+              scenLabel || '',
+              `${speechCount} speech turn${speechCount === 1 ? '' : 's'}`,
+              `${actionCount} action item${actionCount === 1 ? '' : 's'}`,
+              `${cueCount} room cue${cueCount === 1 ? '' : 's'}`,
+            ].filter(Boolean).join(' · ')}
+          </div>
+        ) : (
+          <p className="meta-line" style={{ margin: 0 }}>
+            Choose a recording above to scope Copilot answers to that file, or ask across your entire archive.
+          </p>
+        )}
+      </div>
+
       <div className="panel">
         <div className="panel-header">
           <div>
             <h3>Voice Copilot — Conversational Audio Intelligence</h3>
-            <p className="muted" style={{ margin: '3px 0 0' }}>Ask questions about acoustic emphasis, tone of voice, speaker turns, or sound context.</p>
+            <p className="muted" style={{ margin: '3px 0 0' }}>Ask questions about speakers, tasks, vocal emphasis, authenticity, or acoustic room events.</p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <label className="toggle-chip">
@@ -140,11 +252,19 @@ export function AgentView() {
         </div>
 
         <div className="tag-row" style={{ marginBottom: 12 }}>
-          {[
-            'Summarize key spoken takeaways',
-            'Did anyone ask questions or sound stressed?',
-            'Spot high-priority vocal emphasis moments',
-          ].map((preset) => (
+          {(selectedSession
+            ? [
+              `Summarize key points and action items in ${selectedSession.filename}`,
+              `Who asked questions or showed urgent emphasis in ${selectedSession.filename}?`,
+              `What room sounds were detected in ${selectedSession.filename}?`,
+              `Is the voice in ${selectedSession.filename} authentic human or AI-generated?`,
+            ]
+            : [
+              'Summarize my latest uploaded recording',
+              'List all promised deliverables and deadlines',
+              'Did anyone ask questions or sound urgent?',
+            ]
+          ).map((preset) => (
             <button key={preset} className="secondary-btn" style={{ fontSize: 11.5, padding: '5px 12px' }} disabled={busy} onClick={() => submitTurn(undefined, preset)}>
               {preset}
             </button>
@@ -154,29 +274,46 @@ export function AgentView() {
         {err && <div className="notice-bar">{err}</div>}
 
         <div className="chat-box">
-          {turns.map((t, i) => (
-            <div key={i} className={`chat-msg ${t.role}`}>
-              <div className="mono" style={{ fontSize: 10, color: '#94a3b8', marginBottom: 4 }}>
-                {t.role === 'user' ? 'SPEAKER' : 'SONIC COPILOT'}
-                {t.pitch ? ` · Mean F0: ${t.pitch} Hz` : ''}
+          {turns.map((t, i) =>
+            t.role === 'sys' ? (
+              <div key={i} className="muted mono" style={{ textAlign: 'center', fontSize: 11, padding: '4px 0', borderBottom: '1px dashed var(--border)' }}>
+                {t.text}
               </div>
-              <div>{t.text}</div>
-              {t.role === 'user' && t.sounds && t.sounds.length > 0 && (
-                <div className="tag-row">
-                  {t.sounds.map((s, idx) => (
-                    <span key={idx} className="sound-chip">[{s.label}] {Math.round((s.confidence || 0) * 100)}%</span>
-                  ))}
+            ) : (
+              <div key={i} className={`chat-msg ${t.role}`}>
+                <div className="meta-line mono" style={{ fontSize: 10.5, marginBottom: 4 }}>
+                  {t.role === 'user' ? 'USER' : 'SONIC COPILOT'}
+                  {t.focusedFile ? ` · File: ${t.focusedFile}` : ''}
+                  {t.pitch ? ` · Mean F0: ${t.pitch} Hz` : ''}
                 </div>
-              )}
-              {t.role === 'agent' && t.matchedSessions && t.matchedSessions.length > 0 && (
-                <div className="tag-row">
-                  {t.matchedSessions.map((m) => (
-                    <span key={m.session_id} className="tag">Source: {m.filename}</span>
-                  ))}
-                </div>
-              )}
-            </div>
-          ))}
+                <div>{t.text}</div>
+                {t.role === 'user' && t.sounds && t.sounds.length > 0 && (
+                  <div className="tag-row">
+                    {t.sounds.map((s, idx) => (
+                      <span key={idx} className="sound-chip">[{s.label}] {Math.round((s.confidence || 0) * 100)}%</span>
+                    ))}
+                  </div>
+                )}
+                {t.role === 'agent' && t.matchedSessions && t.matchedSessions.length > 0 && (
+                  <div className="tag-row">
+                    {t.matchedSessions.map((m) => (
+                      <button
+                        key={m.session_id}
+                        type="button"
+                        className="tag"
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => onSelectSessionId(m.session_id)}
+                        title="Click to lock Copilot focus to this file"
+                      >
+                        Source: #{m.session_id} {m.filename}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          )}
+          <div ref={chatEndRef} />
         </div>
 
         <div className="input-bar">
@@ -187,7 +324,7 @@ export function AgentView() {
           <input
             className="input-field"
             value={text}
-            placeholder="Type or speak a question about your audio..."
+            placeholder={selectedSession ? `Ask a question about ${selectedSession.filename}...` : 'Ask a question across your uploaded audio files...'}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && text.trim() && !busy) {
@@ -214,7 +351,13 @@ export function AgentView() {
   )
 }
 
-export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
+export function WatchView({
+  onAlertLogged,
+  onSessionSaved,
+}: {
+  onAlertLogged: () => void
+  onSessionSaved?: (sessionId: number) => void
+}) {
   const [watching, setWatching] = useState(false)
   const [denoise, setDenoise] = useState(true)
   const [baselineRms, setBaselineRms] = useState(0)
@@ -239,9 +382,32 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
   const eventsRef = useRef<any[]>([])
   const speakerProfilesRef = useRef<{ label: string; f0: number }[]>([])
   const [demoBusy, setDemoBusy] = useState(false)
+  const [savingLive, setSavingLive] = useState(false)
+  const [savedNotice, setSavedNotice] = useState('')
   useEffect(() => { denoiseRef.current = denoise }, [denoise])
   useEffect(() => { baselineRef.current = baselineRms }, [baselineRms])
   useEffect(() => { calibratingRef.current = calibrating }, [calibrating])
+
+  async function handleSaveLiveSession() {
+    if (turnsRef.current.length === 0 && eventsRef.current.length === 0) return
+    setSavingLive(true)
+    setErr('')
+    setSavedNotice('')
+    try {
+      const label = scenario?.scenario_label?.replace(/[^\w\s-]/g, '').trim() || `Live Meeting ${new Date().toISOString().slice(11, 16).replace(':', '')}`
+      const res = await saveLiveSession({
+        filename: `${label}.live`,
+        speech_turns: turnsRef.current,
+        sound_events: eventsRef.current,
+      })
+      setSavedNotice(`Saved "${res.filename}" (#${res.session_id})`)
+      onSessionSaved?.(res.session_id)
+    } catch (e: any) {
+      setErr(e.message || 'Failed to save live meeting')
+    } finally {
+      setSavingLive(false)
+    }
+  }
 
   function assignLiveSpeaker(rawSpeaker?: string, meanF0?: number): string {
     if (rawSpeaker && rawSpeaker.trim()) return rawSpeaker
@@ -426,32 +592,30 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
       )}
 
       {liveQuestion && (
-        <div className="notice-bar" style={{ display: 'flex', alignItems: 'center', gap: 10, borderColor: 'rgba(6, 182, 212, 0.5)', background: 'rgba(6, 182, 212, 0.12)', color: '#cffafe' }}>
-          <HelpCircle size={18} color="#22d3ee" />
-          <span><b>QUESTION ASKED IN ROOM:</b> {liveQuestion}</span>
+        <div className="notice-bar" style={{ display: 'flex', alignItems: 'center', gap: 10, borderLeftColor: 'var(--primary)', color: 'var(--ink)' }}>
+          <HelpCircle size={16} color="var(--primary)" />
+          <span><b>Question Detected:</b> {liveQuestion}</span>
           <button className="secondary-btn" style={{ marginLeft: 'auto', padding: '4px 10px' }} onClick={() => setLiveQuestion(null)}>Dismiss</button>
         </div>
       )}
 
-      <div className="panel" style={{ borderColor: 'rgba(6, 182, 212, 0.35)', background: 'linear-gradient(135deg, rgba(6, 182, 212, 0.08), rgba(18, 21, 34, 0.95))' }}>
+      <div className="panel featured">
         <div className="row-between">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Briefcase size={20} color="#06b6d4" />
+            <Briefcase size={18} color="var(--primary)" />
             <div>
-              <small className="muted" style={{ textTransform: 'uppercase', letterSpacing: '0.07em', fontSize: 10 }}>Live Overarching Corporate Meeting Scenario</small>
-              <h2 style={{ margin: 0, fontSize: 17 }}>{scenario ? scenario.scenario_label : 'Standby — Listening for Corporate Meeting Audio'}</h2>
+              <div className="meta-line" style={{ fontSize: 11 }}>Live Meeting Scenario</div>
+              <h2 style={{ margin: 0, fontSize: 16.5 }}>{scenario ? scenario.scenario_label : 'Standby — Ready to Monitor Audio'}</h2>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <span className="tag ok">{scenario ? scenario.meeting_mood : 'Ready to Monitor'}</span>
-            <span className="tag mono">{liveTurns.length} Remarks · {liveEvents.length} Room Cues</span>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="tag">{scenario ? scenario.meeting_mood : 'Idle'}</span>
+            <span className="meta-line mono">{liveTurns.length} remarks · {liveEvents.length} cues</span>
           </div>
         </div>
         {scenario && scenario.active_cues?.length > 0 && (
-          <div className="tag-row" style={{ marginTop: 10 }}>
-            {scenario.active_cues.map((c, idx) => (
-              <span key={idx} className="sound-chip">{c}</span>
-            ))}
+          <div className="meta-line" style={{ marginTop: 8 }}>
+            {scenario.active_cues.join(' · ')}
           </div>
         )}
       </div>
@@ -472,6 +636,11 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
             <button className="secondary-btn" onClick={runCorporateDemo} disabled={demoBusy}>
               {demoBusy ? 'Running Demo...' : 'Test Sample Meeting'}
             </button>
+            {(liveTurns.length > 0 || liveEvents.length > 0) && (
+              <button className="secondary-btn" onClick={handleSaveLiveSession} disabled={savingLive || demoBusy}>
+                <Save size={14} /> {savingLive ? 'Saving...' : 'Save to Library'}
+              </button>
+            )}
             {watching && (
               <button className="secondary-btn" onClick={() => setCalibrating(true)} disabled={calibrating}>
                 {calibrating ? 'Sampling Room...' : 'Calibrate Room Floor'}
@@ -484,10 +653,11 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
           </div>
         </div>
         {err && <div className="notice-bar">{err}</div>}
+        {savedNotice && <div className="tag ok" style={{ marginBottom: 10 }}>{savedNotice}</div>}
         <div>
           <div className="row-between" style={{ fontSize: 12 }}>
-            <span>Room Level: <b className="mono" style={{ color: '#06b6d4' }}>{rmsDb.toFixed(1)} dB</b> · Floor: <b className="mono">{floorDb}</b></span>
-            <span>Speech Sensor: <b style={{ color: speechActive ? '#10b981' : '#64748b' }}>{speechActive ? 'Speaking Active' : 'Listening'}</b></span>
+            <span>Room Level: <b className="mono" style={{ color: 'var(--ink)' }}>{rmsDb.toFixed(1)} dB</b> · Floor: <b className="mono">{floorDb}</b></span>
+            <span>Speech Sensor: <b style={{ color: speechActive ? 'var(--signal)' : 'var(--ink-dim)' }}>{speechActive ? 'Speaking Active' : 'Listening'}</b></span>
           </div>
           <div className="meter-bar"><div className="meter-fill" style={{ width: `${pct}%` }} /></div>
         </div>
@@ -496,13 +666,13 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
       <div className="panel">
         <div className="panel-header">
           <div>
-            <h3><ClipboardCheck size={16} style={{ verticalAlign: 'middle', marginRight: 7, color: '#10b981' }} />Live Spoken Action Items ({actionItems.length})</h3>
-            <p className="muted" style={{ margin: '2px 0 0' }}>Automatically maps spoken commitments to Speaker, Deliverable, and Deadline in real time.</p>
+            <h3><ClipboardCheck size={15} style={{ verticalAlign: 'middle', marginRight: 7, color: 'var(--signal)' }} />Live Spoken Action Items ({actionItems.length})</h3>
+            <p className="meta-line" style={{ margin: '2px 0 0' }}>Spoken commitments mapped to Speaker, Deliverable, and Deadline.</p>
           </div>
         </div>
         {actionItems.length === 0 ? (
           <p className="muted" style={{ margin: 0 }}>
-            No commitments captured yet. Start the radar and say e.g. &ldquo;I will update GitHub tomorrow by 4 PM&rdquo;, or click &ldquo;Test Sample Meeting&rdquo;.
+            No commitments captured yet. Start the radar or click &ldquo;Test Sample Meeting&rdquo;.
           </p>
         ) : (
           <table className="data-table">
@@ -512,7 +682,7 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
                 <tr key={idx}>
                   <td><span className="tag ok">{a.owner}</span></td>
                   <td><b>{a.task}</b></td>
-                  <td><span className="sound-chip">{a.deadline}</span></td>
+                  <td><span className="tag warn">{a.deadline}</span></td>
                   <td className="mono">{a.priority}</td>
                 </tr>
               ))}
@@ -522,23 +692,23 @@ export function WatchView({ onAlertLogged }: { onAlertLogged: () => void }) {
       </div>
 
       <div className="panel">
-        <div className="panel-header"><h3>Real-Time Workplace Transcript &amp; Room Cues</h3></div>
+        <div className="panel-header"><h3>Live Transcript &amp; Room Cues</h3></div>
         {feed.length === 0 ? (
-          <p className="muted">Click &ldquo;Start Meeting Radar&rdquo; (and &ldquo;Calibrate Room Floor&rdquo; in a loud office), then capture live conversation, questions, commitments, laughter, or door knocks.</p>
+          <p className="muted">Click &ldquo;Start Meeting Radar&rdquo; (and &ldquo;Calibrate Room Floor&rdquo; in noisy rooms) to monitor live conversation and room sounds.</p>
         ) : (
           feed.map((f, i) => (
-            <div key={i} className="list-card" style={{ borderLeft: f.kind === 'speech' ? '3px solid #06b6d4' : f.kind === 'sound' ? '3px solid #f59e0b' : '1px solid var(--border)' }}>
+            <div key={i} className="list-card" style={{ borderLeft: f.kind === 'speech' ? '3px solid var(--primary)' : f.kind === 'sound' ? '3px solid var(--warning)' : '1px solid var(--border)' }}>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                   {f.speaker && <span className="tag ok">{f.speaker}</span>}
-                  {f.emphasis && <span className="tag" style={{ borderColor: 'rgba(168,85,247,0.4)', color: '#d8b4fe' }}>{f.emphasis}</span>}
-                  {f.isQuestion && <span className="sound-chip">? QUESTION · {f.qReason}</span>}
-                  <b>{f.msg}</b>
+                  {f.emphasis && f.emphasis !== 'Neutral' && <span className="tag accent">{f.emphasis}</span>}
+                  {f.isQuestion && <span className="tag accent">? QUESTION · {f.qReason}</span>}
+                  <span style={{ fontWeight: 500, color: 'var(--ink)' }}>{f.msg}</span>
                 </div>
-                {f.cue && <div className="muted" style={{ marginTop: 3 }}>{f.cue}</div>}
-                <div className="muted mono" style={{ marginTop: 2 }}>{f.ts}</div>
+                {f.cue && <div className="meta-line" style={{ marginTop: 3 }}>{f.cue}</div>}
+                <div className="meta-line mono" style={{ marginTop: 2 }}>{f.ts}</div>
               </div>
-              <span className="tag mono">{f.rms.toFixed(1)} dB</span>
+              <span className="tag mono" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>{f.rms.toFixed(1)} dB</span>
             </div>
           ))
         )}
@@ -592,7 +762,7 @@ export function VoiceAuthenticatorView() {
         streamRef.current = null
         const blob = new Blob(chunksRef.current, { type: rec.mimeType || 'audio/webm' })
         if (!blob.size) return
-        const wav = await blobToWavFile(blob, 'voice-sample')
+        const wav = await blobToWavFile(blob, 'Voice Sample', true)
         setFile(wav)
         setAudioUrl(URL.createObjectURL(wav))
       }
@@ -677,12 +847,17 @@ export function VoiceAuthenticatorView() {
         {file && (
           <div className="list-card" style={{ marginBottom: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <FileAudio size={18} color="#06b6d4" />
-              <div><b>{file.name}</b> <span className="muted mono">({(file.size / 1024).toFixed(1)} KB)</span></div>
+              <FileAudio size={17} color="var(--primary)" />
+              <div><b>{file.name}</b> <span className="meta-line mono">({(file.size / 1024).toFixed(1)} KB)</span></div>
             </div>
-            <button className="primary-btn" onClick={runScan} disabled={busy}>
-              {busy ? 'Scanning Biometrics...' : 'Run Authenticity Scan'}
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="secondary-btn" onClick={() => { setFile(null); setAudioUrl(''); setResult(null); setErr('') }}>
+                Clear
+              </button>
+              <button className="primary-btn" onClick={runScan} disabled={busy}>
+                {busy ? 'Scanning Biometrics...' : 'Run Authenticity Scan'}
+              </button>
+            </div>
           </div>
         )}
 
@@ -693,26 +868,17 @@ export function VoiceAuthenticatorView() {
             <div
               className="panel"
               style={{
-                background: result.is_synthetic
-                  ? 'rgba(239, 68, 68, 0.08)'
-                  : result.authenticity_score >= 68
-                  ? 'rgba(16, 185, 129, 0.08)'
-                  : 'rgba(245, 158, 11, 0.08)',
-                borderColor: result.is_synthetic
-                  ? 'rgba(239, 68, 68, 0.4)'
-                  : result.authenticity_score >= 68
-                  ? 'rgba(16, 185, 129, 0.4)'
-                  : 'rgba(245, 158, 11, 0.4)',
+                borderLeft: `3px solid ${result.is_synthetic ? 'var(--danger)' : result.authenticity_score >= 68 ? 'var(--signal)' : 'var(--warning)'}`,
               }}
             >
               <div className="row-between">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                   {result.is_synthetic ? (
-                    <ShieldAlert size={28} color="#ef4444" />
+                    <ShieldAlert size={28} color="var(--danger)" />
                   ) : result.authenticity_score >= 68 ? (
-                    <ShieldCheck size={28} color="#10b981" />
+                    <ShieldCheck size={28} color="var(--signal)" />
                   ) : (
-                    <AlertTriangle size={28} color="#f59e0b" />
+                    <AlertTriangle size={28} color="var(--warning)" />
                   )}
                   <div>
                     <h2 style={{ margin: 0, fontSize: 18 }}>{result.verdict}</h2>
@@ -721,7 +887,7 @@ export function VoiceAuthenticatorView() {
                 </div>
                 <div style={{ textAlign: 'right' }}>
                   <small className="muted" style={{ display: 'block', textTransform: 'uppercase', fontSize: 10 }}>Authenticity Index</small>
-                  <b className="mono" style={{ fontSize: 24, color: result.authenticity_score >= 68 ? '#10b981' : result.is_synthetic ? '#ef4444' : '#f59e0b' }}>
+                  <b className="mono" style={{ fontSize: 24, color: result.authenticity_score >= 68 ? 'var(--signal)' : result.is_synthetic ? 'var(--danger)' : 'var(--warning)' }}>
                     {result.authenticity_score}%
                   </b>
                 </div>
@@ -733,10 +899,10 @@ export function VoiceAuthenticatorView() {
                   style={{
                     width: `${result.authenticity_score}%`,
                     background: result.is_synthetic
-                      ? '#ef4444'
+                      ? 'var(--danger)'
                       : result.authenticity_score >= 68
-                      ? '#10b981'
-                      : '#f59e0b',
+                        ? 'var(--signal)'
+                        : 'var(--warning)',
                   }}
                 />
               </div>
@@ -762,8 +928,8 @@ export function VoiceAuthenticatorView() {
                   <span className="muted" style={{ fontSize: 11 }}>{result.metrics.lpc_status}</span>
                 </div>
                 <div className="metric-cell">
-                  <small>High-Band Spectral Roll-off</small>
-                  <b>{result.metrics.hf_ratio ?? '—'}</b>
+                  <small>Upper-Band Vocoder Flatness</small>
+                  <b>{result.metrics.hi_band_flatness != null ? Number(result.metrics.hi_band_flatness).toFixed(3) : (result.metrics.hf_ratio != null ? Number(result.metrics.hf_ratio).toFixed(4) : '—')}</b>
                   <span className="muted" style={{ fontSize: 11 }}>{result.metrics.hf_status}</span>
                 </div>
               </div>
@@ -790,20 +956,20 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
   ]
   return (
     <div
-      style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(6px)', display: 'grid', placeItems: 'center', zIndex: 50, padding: 20 }}
+      style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.45)', backdropFilter: 'blur(4px)', display: 'grid', placeItems: 'center', zIndex: 50, padding: 20 }}
       onClick={onClose}
     >
       <div className="panel" style={{ maxWidth: 640, width: '100%', maxHeight: '85vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
         <div className="panel-header">
           <div>
-            <h3>SonicVoice Engine Architecture</h3>
-            <p className="muted" style={{ margin: '3px 0 0' }}>Acoustic ResNet-18 (Fold-4 Val: 88.75% · Fold-5 Test: 80.00% · Macro-F1: 0.787)</p>
+            <h3>SonicCaption Engine Architecture</h3>
+            <p className="muted" style={{ margin: '3px 0 0' }}>SonicAcousticResNet-18 (Fold-4 Val: 88.75% · Fold-5 Test: 80.00% · Macro-F1: 0.787)</p>
           </div>
           <button className="secondary-btn" onClick={onClose}><X size={14} /> Close</button>
         </div>
         <p className="muted" style={{ marginTop: 0 }}>
-          End-to-End Pipeline: Spectral Subtraction OLA denoising, Autocorrelation F0 pitch tracking, Levinson-Durbin LPC vocal tract formants,
-          K-Means VQ speaker diarization, Subsequence DTW query spotter, Silero VAD, Discrete Markov Scene &amp; Prosody HMM smoothing, Groq Whisper + LLaMA-3 Copilot.
+          End-to-End Pipeline: Boll OLA Spectral Subtraction denoising, Autocorrelation F0 pitch tracking &amp; Prosody question/emphasis detector, Levinson-Durbin LPC vocal tract formants,
+          DCT+F0 two-stage Speaker Diarization, Subsequence DTW query spotter, Silero VAD, Discrete Markov Scene &amp; Prosody HMM smoothing, Groq Whisper v3 + openai/gpt-oss-20b Copilot.
         </p>
         <table className="data-table">
           <thead><tr><th>ESC-50 Category</th><th>Precision</th><th>Recall</th><th>F1-Score</th><th>Support</th></tr></thead>
@@ -815,6 +981,148 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
         </table>
         <div style={{ marginTop: 14, fontSize: 12 }} className="tag ok"><CheckCircle2 size={13} /> Weights Loaded: backend/src/soniccaption/services/weights/</div>
       </div>
+    </div>
+  )
+}
+
+export function AccessibilityGuideView({ onNavigate }: { onNavigate: (tab: 'workspace' | 'watch' | 'authenticator' | 'agent') => void }) {
+  return (
+    <div className="content">
+      <div className="panel featured">
+        <h2 style={{ margin: '0 0 6px', fontSize: 18 }}>How SonicCaption Supports Deaf Professionals at Work</h2>
+        <p className="muted" style={{ margin: 0, maxWidth: 820 }}>
+          More than 430 million people globally live with disabling hearing loss, yet ordinary speech-to-text captions only output bare words.
+          In workplace meetings, deaf employees miss who spoke, whether a colleague asked a question or raised an urgent blocker, off-mic room cues (laughter, applause, door knocks), and who committed to which task.
+        </p>
+      </div>
+
+      <div className="grid-2">
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Speaker Tracking, Tone &amp; Questions</h3>
+            <button className="secondary-btn" style={{ padding: '4px 10px', fontSize: 11.5 }} onClick={() => onNavigate('workspace')}>
+              Open Studio
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Separates speakers via formant and pitch clustering (Speaker 1, Speaker 2, Speaker 3), annotates every sentence with a single delivery tag, and detects questions even when Whisper omits a question mark.
+          </p>
+          <div className="tag-row" style={{ marginTop: 10 }}>
+            <span className="tag danger">Urgent</span>
+            <span className="tag warn">Emphatic</span>
+            <span className="tag accent">Assertive</span>
+            <span className="tag accent">? QUESTION</span>
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Workplace Room Sound Awareness</h3>
+            <button className="secondary-btn" style={{ padding: '4px 10px', fontSize: 11.5 }} onClick={() => onNavigate('watch')}>
+              Open Live Radar
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            A fine-tuned 10-class ResNet-18 classifier with Silero VAD speech masking and room-floor calibration surfaces social and safety cues while filtering out steady AC or fan noise:
+          </p>
+          <div className="meta-line" style={{ marginTop: 10 }}>
+            Laughter (banter) · Clapping (agreement) · Door knock (entrance / desk tap) · Glass breaking (loud impact) · Siren (safety alert)
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <h3>Automated Action Items &amp; Copilot</h3>
+            <button className="secondary-btn" style={{ padding: '4px 10px', fontSize: 11.5 }} onClick={() => onNavigate('agent')}>
+              Open Copilot
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Continuously infers the meeting scenario (e.g. Sprint Standup, Client Sync, Voice Question) and captures spoken commitments into an Owner, Deliverable, and Deadline table without requiring manual note-taking.
+          </p>
+          <div className="list-card" style={{ marginTop: 10, marginBottom: 0 }}>
+            <div>
+              <span style={{ fontWeight: 600, color: 'var(--ink)' }}>Speaker 3</span>
+              <span className="muted" style={{ marginLeft: 8 }}>Update GitHub</span>
+            </div>
+            <span className="meta-line mono">Tomorrow · 4 PM</span>
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-header">
+            <h3>AI Voice Screening &amp; Visual Signal Clarity</h3>
+            <button className="secondary-btn" style={{ padding: '4px 10px', fontSize: 11.5 }} onClick={() => onNavigate('authenticator')}>
+              Open Authenticator
+            </button>
+          </div>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Measures micro-pitch jitter, amplitude shimmer, LPC residual kurtosis, and high-frequency neural vocoder gridding to flag synthetic TTS callers. Signal plots pair every spectrogram and formant chart with plain-English takeaways.
+          </p>
+        </section>
+      </div>
+
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h3>Comparison vs. Standard Captioning Systems</h3>
+            <p className="meta-line" style={{ margin: '2px 0 0' }}>Summary of workplace accessibility capabilities from the project report.</p>
+          </div>
+        </div>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>System</th>
+                <th>Speech + Speakers</th>
+                <th>Emphasis &amp; Questions</th>
+                <th>Room Cues</th>
+                <th>Action Items</th>
+                <th>AI Voice Check</th>
+                <th>Exports</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Standard Whisper</td>
+                <td>Text only</td>
+                <td>Punctuation only</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+                <td>SRT, JSON</td>
+              </tr>
+              <tr>
+                <td>Google Live Transcribe</td>
+                <td>Live text</td>
+                <td>No</td>
+                <td>Basic icons</td>
+                <td>No</td>
+                <td>No</td>
+                <td>None</td>
+              </tr>
+              <tr>
+                <td>PANNs / AudioSet</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Raw 527 tags</td>
+                <td>No</td>
+                <td>No</td>
+                <td>Raw tags</td>
+              </tr>
+              <tr style={{ background: 'var(--primary-soft)' }}>
+                <td><b style={{ color: 'var(--ink)' }}>SonicCaption</b></td>
+                <td><span style={{ color: 'var(--signal)', fontWeight: 500 }}>Whisper + Diarization</span></td>
+                <td>1-word tag + pitch rise</td>
+                <td>ResNet-18 (80%)</td>
+                <td>Owner · Task · Deadline</td>
+                <td><span style={{ color: 'var(--signal)', fontWeight: 500 }}>Vocal Forensics</span></td>
+                <td className="mono" style={{ fontSize: 11 }}>.srt .vtt .json .csv .txt</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   )
 }

@@ -31,7 +31,11 @@ def test_invalid_upload_rejected():
 
 
 def test_live_analyze_agent_watch_and_crud(tmp_path, monkeypatch):
+    import app.main as main_mod
+
     monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "api_test.db"))
+    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store_crud")
+    (tmp_path / "audio_store_crud").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     c = TestClient(app)
 
@@ -161,10 +165,13 @@ def test_stationary_fan_noise_produces_no_false_events_or_alerts(tmp_path, monke
 
 def test_query_dtw_and_copilot_archive_qa(tmp_path, monkeypatch):
     import io
+    import app.main as main_mod
     import soundfile as sf
     from soniccaption.audio.io import load_audio
 
     monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "copilot_test.db"))
+    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store_dtw")
+    (tmp_path / "audio_store_dtw").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     c = TestClient(app)
 
@@ -247,3 +254,82 @@ def test_query_dtw_and_copilot_archive_qa(tmp_path, monkeypatch):
     assert lj["action_items"][0]["owner"] == "Speaker 3"
     assert "Update GitHub" in lj["action_items"][0]["task"]
     assert lj["meeting_scenario"]["scenario_label"] != ""
+
+
+def test_file_library_crud_audio_persistence_and_scoped_copilot(tmp_path, monkeypatch):
+    import app.main as main_mod
+    from soniccaption.services import session_store
+
+    monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "library_test.db"))
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store")
+    (tmp_path / "audio_store").mkdir(parents=True, exist_ok=True)
+    c = TestClient(app)
+
+    # Save two distinct files via analyze + save-live
+    with open("sample_test.wav", "rb") as f:
+        r1 = c.post(
+            "/api/v1/audio/analyze",
+            files={"file": ("sprint_kickoff.wav", f, "audio/wav")},
+            data={"denoise": "true", "source_type": "upload", "save_log": "true"},
+        )
+    assert r1.status_code == 200
+    sid1 = r1.json()["session_id"]
+
+    # Stored WAV playback endpoint and session detail endpoint
+    detail = c.get(f"/api/v1/sessions/{sid1}")
+    assert detail.status_code == 200
+    assert detail.json()["has_audio"] is True
+    assert detail.json()["filename"] == "sprint_kickoff.wav"
+
+    aud = c.get(f"/api/v1/sessions/{sid1}/audio")
+    assert aud.status_code == 200 and aud.headers["content-type"] == "audio/wav" and aud.content[:4] == b"RIFF"
+
+    # Rename endpoint
+    ren = c.patch(f"/api/v1/sessions/{sid1}", json={"filename": "sprint_kickoff_renamed.wav"})
+    assert ren.status_code == 200 and ren.json()["filename"] == "sprint_kickoff_renamed.wav"
+
+    # Save live meeting session with explicit speaker action items & cues
+    live_save = c.post(
+        "/api/v1/sessions/save-live",
+        json={
+            "filename": "Engineering Sync.live",
+            "speech_turns": [
+                {"start": 0.5, "end": 3.0, "speaker": "Speaker 1", "emphasis_tag": "Assertive", "is_question": True, "text": "Is the release ready?"},
+                {"start": 3.5, "end": 7.0, "speaker": "Speaker 3", "emphasis_tag": "Urgent", "is_question": False, "text": "I will deploy GitHub tonight at 9 PM."},
+            ],
+            "sound_events": [{"start": 7.5, "end": 8.2, "label": "Door knock", "confidence": 0.91, "workplace_cue": "Door cue"}],
+        },
+    )
+    assert live_save.status_code == 200
+    sid_live = live_save.json()["session_id"]
+    assert live_save.json()["action_items"][0]["owner"] == "Speaker 3"
+
+    # Scoped Copilot text turn MUST focus sid_live and NOT pollute /api/v1/sessions with voice_agent rows
+    count_before = len(c.get("/api/v1/sessions").json()["sessions"])
+    ag = c.post(
+        "/api/v1/agent/turn",
+        data={"text": "Who owns action items and what sounds happened?", "session_id": str(sid_live), "history_json": "[]"},
+    )
+    assert ag.status_code == 200
+    aj = ag.json()
+    assert aj["focused_filename"] == "Engineering Sync.live"
+    assert "Speaker 3" in aj["reply"]
+    assert "Door knock" in aj["reply"]
+    assert len(c.get("/api/v1/sessions").json()["sessions"]) == count_before
+    assert not any(s["source_type"] == "voice_agent" for s in session_store.list_sessions(limit=20))
+
+    # Scoped DTW query targets explicitly selected sid1
+    with open("sample_test.wav", "rb") as f:
+        q_resp = c.post(
+            "/api/v1/audio/query-dtw",
+            files={"file": ("query.wav", f, "audio/wav")},
+            data={"denoise": "false", "session_id": str(sid1)},
+        )
+    assert q_resp.status_code == 200
+    assert q_resp.json()["target_filename"] == "sprint_kickoff_renamed.wav"
+
+    # Delete removes both DB row and stored WAV file
+    assert c.delete(f"/api/v1/sessions/{sid1}").status_code == 200
+    assert c.get(f"/api/v1/sessions/{sid1}/audio").status_code == 404
+    assert c.delete(f"/api/v1/sessions/{sid_live}").status_code == 200

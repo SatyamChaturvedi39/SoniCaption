@@ -33,11 +33,16 @@ export async function authenticateVoice(file: File, denoise = true): Promise<any
   return reqJson<any>('/api/v1/voice/authenticate', { method: 'POST', body: form })
 }
 
-export async function queryAudioByVoice(file: File, denoise = true): Promise<{ query_duration: number; matches: DtwSpotMatch[] }> {
+export async function queryAudioByVoice(
+  file: File,
+  denoise = true,
+  sessionId?: number | null,
+): Promise<{ query_duration: number; target_filename?: string; matches: DtwSpotMatch[] }> {
   const form = new FormData()
   form.append('file', file)
   form.append('denoise', String(denoise))
-  return reqJson<{ query_duration: number; matches: DtwSpotMatch[] }>('/api/v1/audio/query-dtw', { method: 'POST', body: form })
+  if (sessionId != null) form.append('session_id', String(sessionId))
+  return reqJson<{ query_duration: number; target_filename?: string; matches: DtwSpotMatch[] }>('/api/v1/audio/query-dtw', { method: 'POST', body: form })
 }
 
 export async function sendAgentTurn(params: {
@@ -45,12 +50,14 @@ export async function sendAgentTurn(params: {
   text?: string
   denoise?: boolean
   history?: { role: string; text: string }[]
+  sessionId?: number | null
 }): Promise<AgentTurnResponse> {
   const form = new FormData()
   if (params.file) form.append('file', params.file)
   if (params.text) form.append('text', params.text)
   form.append('denoise', String(params.denoise ?? true))
   form.append('history_json', JSON.stringify(params.history || []))
+  if (params.sessionId != null) form.append('session_id', String(params.sessionId))
   return reqJson<AgentTurnResponse>('/api/v1/agent/turn', { method: 'POST', body: form })
 }
 
@@ -83,6 +90,26 @@ export async function deriveLiveMeetingIntelligence(
 
 export const getSessions = (search = '') =>
   reqJson<{ sessions: SessionLog[] }>(`/api/v1/sessions?search=${encodeURIComponent(search)}`)
+
+export const getSessionDetail = (sessionId: number) =>
+  reqJson<Analysis>(`/api/v1/sessions/${sessionId}`)
+
+export const getSessionAudioUrl = (sessionId: number) =>
+  `${API}/api/v1/sessions/${sessionId}/audio`
+
+export const renameSession = (sessionId: number, filename: string) =>
+  reqJson<SessionLog>(`/api/v1/sessions/${sessionId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename }),
+  })
+
+export const saveLiveSession = (payload: { filename: string; speech_turns: any[]; sound_events: any[] }) =>
+  reqJson<{ session_id: number; filename: string; meeting_scenario: any; action_items: any[] }>('/api/v1/sessions/save-live', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
 
 export const getSimilarSessions = (sessionId: number) =>
   reqJson<{ matches: SimilarSession[] }>(`/api/v1/sessions/${sessionId}/similar`)

@@ -94,7 +94,26 @@ except Exception as exc:  # pragma: no cover
 
 
 ALLOWED_AUDIO_EXTS = {".wav", ".webm", ".ogg", ".mp3", ".m4a", ".flac"}
+AUDIO_STORE_DIR = BASE_DIR / "data" / "audio"
 LAST_AUDIO_CONTEXT: Dict[str, Any] = {}
+
+
+def _session_audio_path(session_id: int) -> Path:
+    return AUDIO_STORE_DIR / f"session_{int(session_id)}.wav"
+
+
+def _save_session_audio(session_id: int, samples: np.ndarray, sr: int = 16000) -> None:
+    try:
+        AUDIO_STORE_DIR.mkdir(parents=True, exist_ok=True)
+        clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+        pcm16 = (clipped * 32767.0).astype(np.int16)
+        with wave.open(str(_session_audio_path(session_id)), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm16.tobytes())
+    except Exception:
+        pass
 
 app = FastAPI(
     title="SonicCaption API",
@@ -330,8 +349,8 @@ def _run_multimodal_core(
     asr_time_ms = round((time.perf_counter() - t_asr) * 1000, 1)
 
     pitch_stats = estimate_pitch_contour(active_samples, sr=sample_rate)
-    sentence_speech = split_sentences_with_words(raw_speech)
-    diarized_speech = diarize_speakers(active_samples, sentence_speech, sr=sample_rate, max_speakers=3)
+    sentence_speech = split_sentences_with_words(raw_speech, vad_segments=vad_segments)
+    diarized_speech = diarize_speakers(active_samples, sentence_speech, sr=sample_rate, max_speakers=4)
     prosody_speech = analyze_segment_prosody(active_samples, diarized_speech, sr=sample_rate)
 
     # When speech is present, the quietest non-speech frames measure the ambient room/fan floor
@@ -344,12 +363,15 @@ def _run_multimodal_core(
             quiet_floor = float(np.percentile(non_zero, 20)) if non_zero.size else 0.0
             room_baseline = max(float(denoise_info.get("noise_floor_rms", 0.0)), quiet_floor)
 
+    # Run sound CNN on raw samples when noise floor is mild (avoids spectral-subtraction transient cliffs),
+    # and on denoised audio when steady fan/ambient floor is genuinely high (>= 0.015).
+    sound_input = active_samples if float(denoise_info.get("noise_floor_rms", 0.0)) >= 0.015 else raw_samples
     t_cnn = time.perf_counter()
     raw_events = detect_sound_events(
-        active_samples,
+        sound_input,
         sample_rate,
         threshold=0.0,
-        silence_rms=0.012,
+        silence_rms=0.003,
         ignore_ambient=True,
         baseline_rms=room_baseline,
         model_source=model_source,
@@ -362,9 +384,9 @@ def _run_multimodal_core(
         vad_segments=vad_segments,
         config=FusionConfig(
             event_threshold=0.62,
-            class_thresholds={"laughing": 0.85, "dog": 0.80, "glass_breaking": 0.82},
+            class_thresholds={"laughing": 0.85, "dog": 0.80, "glass_breaking": 0.85, "sneezing": 0.85},
             overlap_policy="suppress",
-            speech_overlap_ratio=0.40,
+            speech_overlap_ratio=0.28,
             duration=duration,
         ),
         speech_source=speech_source,
@@ -416,7 +438,7 @@ def _run_multimodal_core(
     prosody_hmm = decode_prosody_hmm(speech_segments, duration, step_s=1.0)
     mfcc_signature = extract_clip_signature(active_samples, sr=sample_rate)
     diagnostics = _build_signal_diagnostics(raw_samples, denoise_info["denoised"], sample_rate, denoise_info, pitch=pitch_stats)
-    voice_authenticity = detect_synthetic_voice(active_samples, sr=sample_rate, speech_intervals=vad_segments)
+    voice_authenticity = detect_synthetic_voice(raw_samples, sr=sample_rate, speech_intervals=vad_segments)
 
     LAST_AUDIO_CONTEXT.clear()
     LAST_AUDIO_CONTEXT.update(
@@ -533,7 +555,7 @@ async def analyze_audio(
             "voice_authenticity": res.get("voice_authenticity", {}),
         }
 
-        prior_sessions = session_store.list_sessions(limit=25)
+        prior_sessions = session_store.list_sessions(limit=25, exclude_source_types=("voice_agent",))
         session_id = None
         saved_reminders: List[Dict[str, Any]] = []
         if save_log:
@@ -550,6 +572,7 @@ async def analyze_audio(
                 timeline=res["timeline"],
                 metrics=metrics,
             )
+            _save_session_audio(session_id, res["raw_samples"], res["sample_rate"])
             for rem in insights["reminders"]:
                 saved_reminders.append(
                     session_store.add_reminder(
@@ -613,13 +636,25 @@ async def analyze_audio(
 async def query_audio_dtw(
     file: UploadFile = File(...),
     denoise: bool = Form(True),
+    session_id: Optional[int] = Form(None),
 ):
     """Query-by-Example Spoken Keyword / Sound Spotter using Subsequence DTW over MFCCs."""
     if not HAS_LIVE_MODEL:
         raise HTTPException(status_code=503, detail="Live ML pipeline unavailable.")
-    target_samples = LAST_AUDIO_CONTEXT.get("active_samples")
+
+    target_samples = None
+    target_name = LAST_AUDIO_CONTEXT.get("filename", "")
+    if session_id is not None:
+        audio_p = _session_audio_path(session_id)
+        if audio_p.is_file():
+            loaded_t = load_audio(str(audio_p), target_sr=16000, to_mono=True, normalize_peak=False)
+            target_samples = loaded_t.samples
+            sess_obj = session_store.get_session(session_id)
+            target_name = sess_obj["filename"] if sess_obj else audio_p.name
+    if target_samples is None:
+        target_samples = LAST_AUDIO_CONTEXT.get("active_samples")
     if target_samples is None or len(target_samples) < 800:
-        raise HTTPException(status_code=400, detail="Analyze a recording in Audio Studio first before querying by voice.")
+        raise HTTPException(status_code=400, detail="Analyze or open a saved recording with stored audio first.")
 
     ext = _validate_audio_ext(file.filename)
     data = await _read_upload_bytes(file)
@@ -633,7 +668,7 @@ async def query_audio_dtw(
         q_samples = spectral_subtraction_denoise(q_audio.samples, sr=16000)["denoised"] if denoise else q_audio.samples
         matches = subsequence_dtw_search(q_samples, target_samples, sr=16000, top_k=3)
         return {
-            "target_filename": LAST_AUDIO_CONTEXT.get("filename", ""),
+            "target_filename": target_name,
             "query_duration": round(float(q_audio.duration), 2),
             "matches": matches,
         }
@@ -659,9 +694,12 @@ async def authenticate_voice_clip(
         wav_path, cleanup_paths = _write_temp_wav(data, ext)
         audio_data = load_audio(wav_path, target_sr=16000, to_mono=True, normalize_peak=False)
         samples = audio_data.samples
+        # Only denoise when genuine stationary background noise is high (>= 0.018 RMS)
+        # so clean speech retains true pause-floor & upper-band vocoder biomarkers.
         if denoise:
             den = spectral_subtraction_denoise(samples, sr=16000)
-            samples = den["denoised"]
+            if float(den.get("noise_floor_rms", 0.0)) >= 0.018:
+                samples = den["denoised"]
         res = detect_synthetic_voice(samples, sr=16000)
         res["filename"] = file.filename
         res["duration"] = round(float(audio_data.duration), 2)
@@ -677,6 +715,7 @@ async def voice_agent_turn(
     text: Optional[str] = Form(None),
     denoise: bool = Form(True),
     history_json: str = Form("[]"),
+    session_id: Optional[int] = Form(None),
 ):
     if not HAS_LIVE_MODEL:
         raise HTTPException(status_code=503, detail="Live ML pipeline unavailable.")
@@ -697,6 +736,7 @@ async def voice_agent_turn(
         snr_before, snr_after, vad_ratio = 0.0, 0.0, 0.0
         timeline: List[Dict[str, Any]] = []
         filename = "voice_agent_turn"
+        raw_audio_for_store: Optional[np.ndarray] = None
 
         if file is not None:
             ext = _validate_audio_ext(file.filename)
@@ -724,33 +764,41 @@ async def voice_agent_turn(
             snr_after = res["denoise_info"]["snr_after_db"]
             vad_ratio = res["vad_ratio"]
             timeline = res["timeline"]
+            raw_audio_for_store = res["raw_samples"]
 
         pending = session_store.list_reminders(status="pending")
-        all_sessions = session_store.list_sessions(limit=25)
-        archive_first = sorted(all_sessions, key=lambda s: (1 if s.get("source_type") == "voice_agent" else 0, -(s.get("id") or 0)))
+        archive_sessions = session_store.list_sessions(limit=25, exclude_source_types=("voice_agent",))
+        focused_session = session_store.get_session(session_id) if session_id is not None else None
         turn = agent_service.run_voice_agent_turn(
             user_text=user_text,
             sound_events=sound_events,
             pitch_stats=pitch_stats,
             pending_reminders=pending,
             history=history,
-            recent_sessions=archive_first[:12],
+            recent_sessions=archive_sessions[:12],
+            focused_session=focused_session,
         )
 
-        sid = session_store.save_session(
-            filename=filename,
-            source_type="voice_agent",
-            duration=round(duration, 2),
-            speech_source=speech_source,
-            vad_speech_ratio=vad_ratio,
-            snr_before_db=snr_before,
-            snr_after_db=snr_after,
-            denoised=denoise,
-            summary=user_text or "(ambient-only turn)",
-            agent_reply=turn["reply"],
-            timeline=timeline,
-            metrics={"sound_events": sound_events, "pitch_stats": pitch_stats, "provider": turn["provider"]},
-        )
+        # Only persist a new audio session if the user actually spoke/uploaded an audio file;
+        # text-only queries about existing files do not pollute the audio file library.
+        sid = session_id or 0
+        if file is not None:
+            sid = session_store.save_session(
+                filename=filename,
+                source_type="voice_agent",
+                duration=round(duration, 2),
+                speech_source=speech_source,
+                vad_speech_ratio=vad_ratio,
+                snr_before_db=snr_before,
+                snr_after_db=snr_after,
+                denoised=denoise,
+                summary=user_text or "(ambient-only turn)",
+                agent_reply=turn["reply"],
+                timeline=timeline,
+                metrics={"sound_events": sound_events, "pitch_stats": pitch_stats, "provider": turn["provider"]},
+            )
+            if raw_audio_for_store is not None:
+                _save_session_audio(sid, raw_audio_for_store, 16000)
 
         saved_reminders = [
             session_store.add_reminder(
@@ -758,7 +806,7 @@ async def voice_agent_turn(
                 due_time=r["due_time"],
                 priority=r["priority"],
                 trigger_source=r.get("trigger_source", "speech_action"),
-                session_id=sid,
+                session_id=sid if sid > 0 else None,
             )
             for r in turn["new_reminders"]
         ]
@@ -773,6 +821,7 @@ async def voice_agent_turn(
             "new_reminders": saved_reminders,
             "new_notes": saved_reminders,
             "matched_sessions": turn.get("matched_sessions", []),
+            "focused_filename": turn.get("focused_filename"),
             "warnings": warnings,
         }
     finally:
@@ -887,14 +936,149 @@ async def compute_live_meeting_intelligence(payload: Dict[str, Any] = Body(...))
 
 # --------------------------------------------------------------------------- History, Reminders & Alerts CRUD
 @app.get("/api/v1/sessions")
-def get_sessions(search: str = Query(""), limit: int = Query(50, ge=1, le=200)):
-    return {"sessions": session_store.list_sessions(search=search, limit=limit)}
+def get_sessions(
+    search: str = Query(""),
+    limit: int = Query(50, ge=1, le=200),
+    include_agent: bool = Query(False),
+):
+    excl = None if include_agent else ("voice_agent",)
+    sessions = session_store.list_sessions(search=search, limit=limit, exclude_source_types=excl)
+    for s in sessions:
+        s["has_audio"] = _session_audio_path(s["id"]).is_file()
+    return {"sessions": sessions}
+
+
+@app.get("/api/v1/sessions/{session_id}")
+def get_session_detail(session_id: int):
+    match = session_store.get_session(session_id)
+    if not match:
+        raise HTTPException(status_code=404, detail="Session not found")
+    all_sess = session_store.list_sessions(limit=25, exclude_source_types=("voice_agent",))
+    sig = (match.get("metrics") or {}).get("mfcc_signature") or []
+    sim = find_similar_sessions_dtw(sig, all_sess, current_session_id=session_id, top_k=3) if sig else []
+    metrics = match.get("metrics") or {}
+    return {
+        "session_id": match["id"],
+        "filename": match["filename"],
+        "source_type": match.get("source_type", "upload"),
+        "created_at": match.get("created_at", ""),
+        "duration": match["duration"],
+        "sample_rate": 16000,
+        "mode": "live",
+        "has_audio": _session_audio_path(match["id"]).is_file(),
+        "summary": match.get("summary", ""),
+        "action_items": metrics.get("action_items", []),
+        "meeting_scenario": metrics.get("meeting_scenario", {}),
+        "similar_sessions": sim,
+        "speech_segments": [t for t in match["timeline"] if t.get("category") == "speech"],
+        "sound_events": [t for t in match["timeline"] if t.get("category") == "sound_event"],
+        "timeline": match["timeline"],
+        "voice_authenticity": metrics.get("voice_authenticity", {}),
+        "metrics": metrics,
+    }
+
+
+@app.get("/api/v1/sessions/{session_id}/audio")
+def get_session_audio(session_id: int):
+    p = _session_audio_path(session_id)
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="Stored audio not available for this session")
+    return Response(
+        content=p.read_bytes(),
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.patch("/api/v1/sessions/{session_id}")
+def rename_session_endpoint(session_id: int, payload: Dict[str, Any] = Body(...)):
+    name = str(payload.get("filename") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="filename is required")
+    updated = session_store.rename_session(session_id, name)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return updated
+
+
+@app.post("/api/v1/sessions/save-live")
+def save_live_radar_session(payload: Dict[str, Any] = Body(...)):
+    """Save a Live Meeting Radar stream capture into the persistent audio session library."""
+    title = str(payload.get("filename") or f"Live Meeting ({time.strftime('%H:%M')})").strip()
+    speech_turns = payload.get("speech_turns") or []
+    sound_events = payload.get("sound_events") or []
+    insights = agent_service.extract_session_insights(speech_turns, sound_events)
+
+    timeline: List[Dict[str, Any]] = []
+    idx = 1
+    max_t = 0.0
+    for s in speech_turns:
+        st = round(float(s.get("start", max_t)), 2)
+        en = round(float(s.get("end", st + 2.5)), 2)
+        max_t = max(max_t, en)
+        timeline.append({
+            "id": f"t{idx}",
+            "start": st,
+            "end": en,
+            "category": "speech",
+            "label": s.get("speaker") or "Speaker 1",
+            "speaker": s.get("speaker") or "Speaker 1",
+            "display_text": s.get("text", ""),
+            "confidence": None,
+            "source": "live-radar",
+            "emphasis_tag": s.get("emphasis_tag", "Neutral"),
+            "is_question": bool(s.get("is_question", False)),
+            "question_reason": s.get("question_reason", ""),
+            "mean_f0_hz": s.get("mean_f0_hz", 0.0),
+        })
+        idx += 1
+    for e in sound_events:
+        st = round(float(e.get("start", 0.0)), 2)
+        en = round(float(e.get("end", st + 1.5)), 2)
+        max_t = max(max_t, en)
+        timeline.append({
+            "id": f"t{idx}",
+            "start": st,
+            "end": en,
+            "category": "sound_event",
+            "label": e.get("label", "Event"),
+            "display_text": f"[{e.get('label', 'Event')}]",
+            "workplace_cue": e.get("workplace_cue", ""),
+            "confidence": e.get("confidence", 0.8),
+            "source": "live-radar",
+        })
+        idx += 1
+    timeline.sort(key=lambda item: float(item.get("start", 0.0)))
+
+    metrics = {
+        "model_architecture": "SonicAcousticResNet-18 (Live Radar)",
+        "speech_source": "groq-whisper-live",
+        "summary": insights["summary"],
+        "action_items": insights.get("action_items", []),
+        "meeting_scenario": insights.get("meeting_scenario", {}),
+        "insights_provider": insights.get("provider", "rule-based-local"),
+    }
+    sid = session_store.save_session(
+        filename=title,
+        source_type="live_radar",
+        duration=round(max(max_t, len(speech_turns) * 3.0), 2),
+        speech_source="live-radar",
+        vad_speech_ratio=1.0 if speech_turns else 0.0,
+        snr_before_db=0.0,
+        snr_after_db=0.0,
+        denoised=True,
+        summary=insights["summary"],
+        timeline=timeline,
+        metrics=metrics,
+    )
+    return {"session_id": sid, "filename": title, "meeting_scenario": metrics["meeting_scenario"], "action_items": metrics["action_items"]}
 
 
 @app.delete("/api/v1/sessions/{session_id}")
 def remove_session(session_id: int):
     if not session_store.delete_session(session_id):
         raise HTTPException(status_code=404, detail="Session not found")
+    _session_audio_path(session_id).unlink(missing_ok=True)
     return {"deleted": True, "id": session_id}
 
 

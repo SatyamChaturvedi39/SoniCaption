@@ -144,14 +144,22 @@ def fuse_timeline(speech_segments: list[dict], sound_events: list[dict], vad_seg
                 speech_item[extra_k] = s[extra_k]
         speech.append(speech_item)
 
-    # 2. sound-event stream
+    # 2. sound-event stream: threshold filter, then suppress windows covered by speech BEFORE merging
+    # so a voice-misclassified window adjacent to silence/noise cannot poison a valid room event.
     kept = []
     for e in sound_events:
         thr = cfg.class_thresholds.get(e["label"], cfg.event_threshold)
         if e["confidence"] < thr:
             dropped.append({"item": e, "reason": f"confidence {e['confidence']:.2f} below threshold {thr:.2f}"})
         else:
-            kept.append({**e, "start": _clip(e["start"], cfg.duration), "end": _clip(e["end"], cfg.duration)})
+            ev_clipped = {**e, "start": _clip(e["start"], cfg.duration), "end": _clip(e["end"], cfg.duration)}
+            ratio = _covered(ev_clipped["start"], ev_clipped["end"], speech)
+            very_confident = cfg.keep_if_confidence is not None and ev_clipped["confidence"] >= cfg.keep_if_confidence
+            if cfg.overlap_policy == "suppress" and ratio >= cfg.speech_overlap_ratio and not very_confident:
+                dropped.append({"item": ev_clipped, "reason": f"{ratio:.0%} covered by speech (likely the voice, not a sound event)"})
+            else:
+                kept.append(ev_clipped)
+
     events = []
     for e in merge_events(kept, cfg.merge_gap_s):
         if e["end"] - e["start"] < cfg.min_event_s:
@@ -159,7 +167,7 @@ def fuse_timeline(speech_segments: list[dict], sound_events: list[dict], vad_seg
         else:
             events.append(e)
 
-    # 3. overlap with speech
+    # 3. final overlap annotation & guard on merged spans
     final_events = []
     for e in events:
         ratio = _covered(e["start"], e["end"], speech)

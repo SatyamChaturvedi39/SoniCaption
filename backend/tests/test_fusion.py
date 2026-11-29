@@ -137,3 +137,16 @@ def test_competing_labels_keep_more_confident():
 def test_small_overlap_between_labels_is_allowed():
     out = fuse_timeline([], [ev(0, 4, "rain", 0.9), ev(3.5, 6, "siren", 0.8)])       # only 0.5/2.5 overlap
     assert len(out["timeline"]) == 2
+
+
+def test_speech_misclassification_does_not_poison_adjacent_real_room_event():
+    speech = [{"start": 0.2, "end": 3.2, "text": "Is staging ready?"}]
+    events = [
+        ev(1.0, 4.0, "laughing", 0.99),   # mostly covered by speech -> suppress
+        ev(4.5, 6.5, "laughing", 0.99),   # adjacent (0.5s gap) real room laughter -> MUST survive
+    ]
+    out = fuse_timeline(speech, events, config=FusionConfig(speech_overlap_ratio=0.28, merge_gap_s=0.5))
+    sound_items = [i for i in out["timeline"] if i["category"] == "sound_event"]
+    assert len(sound_items) == 1
+    assert sound_items[0]["label"] == "Laughter"
+    assert sound_items[0]["start"] == 4.5

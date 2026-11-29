@@ -103,3 +103,94 @@ def test_scenario_avoids_substring_false_positives(monkeypatch):
     assert "Incident" not in label
     assert "Engineering" not in label
     assert "Briefing" in label or "Narrative" in label
+
+
+def test_store_rename_exclusion_and_focused_session_copilot(tmp_path, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    db = str(tmp_path / "focused_test.db")
+
+    sid1 = session_store.save_session(
+        filename="budget_review.wav",
+        source_type="upload",
+        duration=12.0,
+        speech_source="groq-whisper",
+        vad_speech_ratio=0.8,
+        snr_before_db=20.0,
+        snr_after_db=28.0,
+        denoised=True,
+        summary="Quarterly budget check.",
+        timeline=[{"start": 0.5, "end": 4.0, "category": "speech", "speaker": "Speaker 1", "display_text": "Speaker 1 will finalize the budget by Friday.", "emphasis_tag": "Assertive"}],
+        metrics={
+            "meeting_scenario": {"scenario_label": "Financial Planning", "meeting_mood": "Focused", "speaker_count": 1, "question_count": 0, "action_count": 1, "active_cues": []},
+            "action_items": [{"owner": "Speaker 1", "task": "Finalize the budget", "deadline": "By Friday", "priority": "medium"}],
+            "voice_authenticity": {"verdict": "Authentic Human Voice", "authenticity_score": 96},
+        },
+        db_path=db,
+    )
+    sid_va = session_store.save_session(
+        filename="agent_turn.wav",
+        source_type="voice_agent",
+        duration=2.0,
+        speech_source="whisper",
+        vad_speech_ratio=0.5,
+        snr_before_db=10.0,
+        snr_after_db=15.0,
+        denoised=True,
+        summary="Chat turn",
+        timeline=[],
+        metrics={},
+        db_path=db,
+    )
+
+    assert len(session_store.list_sessions(exclude_source_types=("voice_agent",), db_path=db)) == 1
+    assert session_store.get_session(sid_va, db_path=db)["source_type"] == "voice_agent"
+
+    ren = session_store.rename_session(sid1, "q4_budget_final.wav", db_path=db)
+    assert ren is not None and ren["filename"] == "q4_budget_final.wav"
+
+    focused = session_store.get_session(sid1, db_path=db)
+    turn = agent_service.run_voice_agent_turn(
+        "What are the action items and authenticity score?",
+        sound_events=[],
+        pitch_stats={},
+        focused_session=focused,
+        recent_sessions=[focused],
+    )
+    assert turn["focused_filename"] == "q4_budget_final.wav"
+    assert "Finalize the budget" in turn["reply"]
+    assert "Authentic Human Voice" in turn["reply"]
+
+
+def test_single_question_scenario_and_reply_drafting(tmp_path, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    db = str(tmp_path / "reply_test.db")
+    turns = [{"start": 0.6, "end": 3.0, "speaker": "Speaker 1", "emphasis_tag": "Assertive", "is_question": True, "text": "well can you actually calculate everything"}]
+    insights = agent_service.extract_session_insights(turns, [], pitch_stats={"mean_f0_hz": 152.4})
+    assert "Engineering" not in insights["meeting_scenario"]["scenario_label"]
+    assert "Question" in insights["meeting_scenario"]["scenario_label"]
+
+    sid = session_store.save_session(
+        filename="Recording 1.wav",
+        source_type="mic_recording",
+        duration=3.8,
+        speech_source="groq-whisper",
+        vad_speech_ratio=0.7,
+        snr_before_db=10.0,
+        snr_after_db=20.0,
+        denoised=True,
+        summary=insights["summary"],
+        timeline=[{"start": 0.6, "end": 3.0, "category": "speech", "speaker": "Speaker 1", "display_text": "well can you actually calculate everything", "emphasis_tag": "Assertive", "is_question": True}],
+        metrics={"meeting_scenario": insights["meeting_scenario"]},
+        db_path=db,
+    )
+    sess = session_store.get_session(sid, db_path=db)
+    reply_turn = agent_service.run_voice_agent_turn(
+        "what does this file say and what should i reply to it",
+        sound_events=[],
+        pitch_stats={},
+        focused_session=sess,
+        recent_sessions=[sess],
+    )
+    low_reply = reply_turn["reply"].lower()
+    assert "calculate everything" in low_reply
+    assert "suggested reply" in low_reply

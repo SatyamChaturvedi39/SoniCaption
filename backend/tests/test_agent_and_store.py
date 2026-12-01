@@ -197,3 +197,43 @@ def test_single_question_scenario_and_reply_drafting(tmp_path, monkeypatch):
     low_reply = reply_turn["reply"].lower()
     assert "calculate everything" in low_reply
     assert "suggested reply" in low_reply
+
+
+def test_session_audio_blob_storage_and_cascade_delete(tmp_path):
+    db = tmp_path / "audio_blob_cascade.db"
+    fake_wav = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00\x01" * 64
+    sid = session_store.save_session(
+        filename="blob_check.wav",
+        source_type="mic_recording",
+        duration=1.25,
+        speech_source="groq-whisper",
+        vad_speech_ratio=0.9,
+        snr_before_db=12.0,
+        snr_after_db=18.5,
+        denoised=True,
+        summary="Recorded check.",
+        timeline=[],
+        metrics={},
+        audio_bytes=fake_wav,
+        audio_sample_rate=16000,
+        db_path=db,
+    )
+    rem = session_store.add_reminder(title="Follow up", due_time="Today", session_id=sid, db_path=db)
+
+    assert session_store.has_session_audio(sid, db_path=db) is True
+    sess = session_store.get_session(sid, db_path=db)
+    assert sess is not None and sess["has_audio"] is True
+
+    audio_rec = session_store.get_session_audio(sid, db_path=db)
+    assert audio_rec is not None
+    assert audio_rec["audio_bytes"] == fake_wav
+    assert audio_rec["size_bytes"] == len(fake_wav)
+    assert audio_rec["sample_rate"] == 16000
+    assert len(audio_rec["sha256"]) == 64
+
+    # Deleting session cascades cleanly into session_audio and nullifies reminder FK
+    assert session_store.delete_session(sid, db_path=db) is True
+    assert session_store.has_session_audio(sid, db_path=db) is False
+    assert session_store.get_session_audio(sid, db_path=db) is None
+    rems = [r for r in session_store.list_reminders(db_path=db) if r["id"] == rem["id"]]
+    assert len(rems) == 1 and rems[0]["session_id"] is None

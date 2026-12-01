@@ -31,11 +31,7 @@ def test_invalid_upload_rejected():
 
 
 def test_live_analyze_agent_watch_and_crud(tmp_path, monkeypatch):
-    import app.main as main_mod
-
     monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "api_test.db"))
-    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store_crud")
-    (tmp_path / "audio_store_crud").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     c = TestClient(app)
 
@@ -165,13 +161,10 @@ def test_stationary_fan_noise_produces_no_false_events_or_alerts(tmp_path, monke
 
 def test_query_dtw_and_copilot_archive_qa(tmp_path, monkeypatch):
     import io
-    import app.main as main_mod
     import soundfile as sf
     from soniccaption.audio.io import load_audio
 
     monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "copilot_test.db"))
-    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store_dtw")
-    (tmp_path / "audio_store_dtw").mkdir(parents=True, exist_ok=True)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     c = TestClient(app)
 
@@ -257,13 +250,10 @@ def test_query_dtw_and_copilot_archive_qa(tmp_path, monkeypatch):
 
 
 def test_file_library_crud_audio_persistence_and_scoped_copilot(tmp_path, monkeypatch):
-    import app.main as main_mod
     from soniccaption.services import session_store
 
     monkeypatch.setenv("SONICCAPTION_DB_PATH", str(tmp_path / "library_test.db"))
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
-    monkeypatch.setattr(main_mod, "AUDIO_STORE_DIR", tmp_path / "audio_store")
-    (tmp_path / "audio_store").mkdir(parents=True, exist_ok=True)
     c = TestClient(app)
 
     # Save two distinct files via analyze + save-live
@@ -282,8 +272,10 @@ def test_file_library_crud_audio_persistence_and_scoped_copilot(tmp_path, monkey
     assert detail.json()["has_audio"] is True
     assert detail.json()["filename"] == "sprint_kickoff.wav"
 
+    from pathlib import Path
     aud = c.get(f"/api/v1/sessions/{sid1}/audio")
     assert aud.status_code == 200 and aud.headers["content-type"] == "audio/wav" and aud.content[:4] == b"RIFF"
+    assert not (Path(__file__).resolve().parents[1] / "data" / "audio" / f"session_{sid1}.wav").exists()
 
     # Rename endpoint
     ren = c.patch(f"/api/v1/sessions/{sid1}", json={"filename": "sprint_kickoff_renamed.wav"})

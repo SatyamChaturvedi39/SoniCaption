@@ -240,35 +240,74 @@ def _is_sentence_end_word(w_txt: str) -> bool:
     return True
 
 
+def _coalesce_unpunctuated_segments(speech_segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge consecutive Whisper segments cut mid-sentence without terminal punctuation."""
+    merged: List[Dict[str, Any]] = []
+    for raw in speech_segments:
+        seg = dict(raw)
+        txt = str(seg.get("text", "")).strip()
+        if not txt:
+            continue
+        seg["text"] = txt
+        seg["words"] = [dict(w) for w in (seg.get("words") or [])]
+
+        if not merged:
+            merged.append(seg)
+            continue
+
+        prev = merged[-1]
+        prev_txt = prev["text"].rstrip()
+        prev_tokens = prev_txt.split()
+        prev_last_tok = prev_tokens[-1] if prev_tokens else ""
+        prev_ends_clean = _is_sentence_end_word(prev_last_tok)
+        gap_s = float(seg.get("start", 0.0)) - float(prev.get("end", 0.0))
+        starts_lower = bool(txt) and (txt[0].islower() or txt[0].isdigit() or txt[0] in ",;")
+        should_merge = (
+            not prev_ends_clean
+            and len(prev_txt) + 1 + len(txt) <= 360
+            and (gap_s < 0.65 or (starts_lower and gap_s <= 1.2))
+        )
+        if should_merge:
+            prev["end"] = max(float(prev.get("end", 0.0)), float(seg.get("end", 0.0)))
+            prev["text"] = f"{prev_txt} {txt}".strip()
+            prev["words"] = [*prev["words"], *seg["words"]]
+        else:
+            merged.append(seg)
+    return merged
+
+
 def split_sentences_with_words(
     speech_segments: List[Dict[str, Any]],
-    pause_gap_s: float = 0.45,
+    pause_gap_s: float = 0.85,
     vad_segments: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Split multi-sentence or multi-turn Whisper segments into clean individual turns
-    using word-timestamp punctuation boundaries, inter-word silence pauses, and
-    Silero VAD speech-turn gaps (>= pause_gap_s) so unpunctuated multi-speaker dialogue separates cleanly.
+    Coalesce mid-clause ASR splits and split multi-sentence or multi-turn segments into clean turns
+    using word-timestamp punctuation boundaries and genuine inter-turn pauses (>= pause_gap_s).
     """
-    if not speech_segments:
+    coalesced = _coalesce_unpunctuated_segments(speech_segments)
+    if not coalesced:
         return []
 
-    # Step 1: When Whisper spans multiple distinct VAD turns (e.g., unpunctuated LibriSpeech dialogue),
-    # split word arrays cleanly across VAD silence boundaries first.
+    # Step 1: When an unpunctuated ASR segment spans multiple distinct VAD turns
+    # (e.g., long silence between speakers), split its word array across those VAD gaps.
     pre_segments: List[Dict[str, Any]] = []
     vad_sorted = sorted(vad_segments or [], key=lambda v: float(v.get("start", 0.0)))
-    for seg in speech_segments:
+    for seg in coalesced:
         words = seg.get("words") or []
         st0 = float(seg.get("start", 0.0))
         en0 = float(seg.get("end", 0.0))
+        has_punct_inside = any(
+            _is_sentence_end_word(str(w.get("word", "")).strip())
+            for w in words[:-1]
+        )
         overlapping_vad = [v for v in vad_sorted if float(v["end"]) > st0 + 0.15 and float(v["start"]) < en0 - 0.15]
-        # Check if there is at least one genuine >= pause_gap_s VAD silence gap inside this segment
         split_cuts = [
             0.5 * (float(overlapping_vad[i]["end"]) + float(overlapping_vad[i + 1]["start"]))
             for i in range(len(overlapping_vad) - 1)
             if float(overlapping_vad[i + 1]["start"]) - float(overlapping_vad[i]["end"]) >= pause_gap_s
         ]
-        if len(words) >= 4 and split_cuts:
+        if not has_punct_inside and len(words) >= 4 and split_cuts:
             buckets: List[List[Dict[str, Any]]] = [[] for _ in range(len(split_cuts) + 1)]
             for w in words:
                 mid = 0.5 * (float(w.get("start", st0)) + float(w.get("end", st0)))
@@ -295,6 +334,10 @@ def split_sentences_with_words(
             out.append(seg)
             continue
 
+        seg_has_punct = any(
+            _is_sentence_end_word(str(w.get("word", "")).strip())
+            for w in words
+        )
         cur_words: List[Dict[str, Any]] = []
         for idx_w, w in enumerate(words):
             w_txt = str(w.get("word", "")).strip()
@@ -303,7 +346,14 @@ def split_sentences_with_words(
             if cur_words:
                 prev_end = float(cur_words[-1].get("end", seg["start"]))
                 cur_start = float(w.get("start", prev_end))
-                if cur_start - prev_end >= pause_gap_s and len(cur_words) >= 2:
+                remaining_words = len(words) - idx_w
+                # Only split unpunctuated runs on genuine inter-turn silences when both sides form clauses.
+                if (
+                    not seg_has_punct
+                    and cur_start - prev_end >= pause_gap_s
+                    and len(cur_words) >= 2
+                    and remaining_words >= 2
+                ):
                     st = round(float(cur_words[0].get("start", seg["start"])), 3)
                     en = round(prev_end, 3)
                     sent = " ".join(str(x.get("word", "")).strip() for x in cur_words).strip()

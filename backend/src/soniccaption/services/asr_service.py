@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -60,9 +61,53 @@ def _wav_bytes(y: np.ndarray) -> bytes:
 
 
 def _attach_words(segments: list[dict], words: list[dict]) -> None:
-    """Groq returns words as one flat list; give each segment the words whose midpoint falls inside it."""
+    """Attach Groq's flat word timestamps to each segment, preserving lexical boundaries across timestamp edge rounding."""
+    if not segments:
+        return
+    if not words:
+        for seg in segments:
+            seg["words"] = []
+        return
+
+    norm = lambda s: re.sub(r"[^\w']+", "", str(s or "").lower())
+    word_idx = 0
+    n_words = len(words)
+    aligned = True
+
     for seg in segments:
-        seg["words"] = [w for w in words if seg["start"] <= (w["start"] + w["end"]) / 2 < seg["end"] + 1e-6]
+        seg_tokens = [tok for tok in str(seg.get("text", "")).split() if tok.strip()]
+        if not seg_tokens:
+            seg["words"] = []
+            continue
+
+        matched: list[dict] = []
+        for tok in seg_tokens:
+            tok_norm = norm(tok)
+            if not tok_norm:
+                continue
+            found_idx = None
+            for probe in range(word_idx, min(word_idx + 4, n_words)):
+                w_norm = norm(words[probe].get("word"))
+                if w_norm == tok_norm or (w_norm and (tok_norm.startswith(w_norm) or w_norm.startswith(tok_norm))):
+                    found_idx = probe
+                    break
+            if found_idx is None:
+                aligned = False
+                break
+            word_obj = dict(words[found_idx])
+            # Preserve segment-level punctuation on aligned words so sentence end detection stays exact.
+            word_obj["word"] = tok
+            matched.append(word_obj)
+            word_idx = found_idx + 1
+
+        if not aligned:
+            break
+        seg["words"] = matched
+
+    if not aligned:
+        # Fallback to midpoint timestamp matching (e.g., partial/custom word payloads).
+        for seg in segments:
+            seg["words"] = [w for w in words if seg["start"] <= (w["start"] + w["end"]) / 2 < seg["end"] + 1e-6]
 
 
 def _clean(result: dict) -> dict:
@@ -135,16 +180,21 @@ class GroqASRProvider:
         for offset in range(0, max(len(y), 1), chunk):            # long files are sent in chunks
             resp = self._post(_wav_bytes(y[offset:offset + chunk]), language, prompt=rolling_prompt)
             t0 = offset / ASR_SAMPLE_RATE
-            segs = [
-                {"start": s["start"] + t0, "end": s["end"] + t0, "text": s.get("text", "")}
+            raw_segs = [
+                {
+                    "start": s["start"] + t0,
+                    "end": s["end"] + t0,
+                    "text": s.get("text", ""),
+                    "_drop": _is_low_confidence_segment(s.get("no_speech_prob"), s.get("avg_logprob"), s.get("compression_ratio")),
+                }
                 for s in resp.get("segments", [])
-                if not _is_low_confidence_segment(s.get("no_speech_prob"), s.get("avg_logprob"), s.get("compression_ratio"))
             ]
             words = [{"start": w["start"] + t0, "end": w["end"] + t0, "word": w.get("word", "")}
                      for w in resp.get("words", []) or []]
-            if not segs and not resp.get("segments") and resp.get("text", "").strip():  # no segments returned: one segment for the chunk
-                segs = [{"start": t0, "end": t0 + min(chunk, len(y) - offset) / ASR_SAMPLE_RATE, "text": resp["text"]}]
-            _attach_words(segs, words)
+            if not raw_segs and not resp.get("segments") and resp.get("text", "").strip():  # no segments returned: one segment for the chunk
+                raw_segs = [{"start": t0, "end": t0 + min(chunk, len(y) - offset) / ASR_SAMPLE_RATE, "text": resp["text"], "_drop": False}]
+            _attach_words(raw_segs, words)
+            segs = [{k: v for k, v in s.items() if k != "_drop"} for s in raw_segs if not s.get("_drop")]
             segments += segs
             detected = detected or resp.get("language")
             if segs:

@@ -98,7 +98,6 @@ ALLOWED_AUDIO_EXTS = {".wav", ".webm", ".ogg", ".mp3", ".m4a", ".flac"}
 DEFAULT_ASR_LANGUAGE = (os.environ.get("SONICCAPTION_ASR_LANGUAGE", "en") or "en").strip()
 MEETING_EXCLUDE_LABELS = {"siren"}
 MEETING_LABEL_REMAP = {"footsteps": "clapping", "desk_banging": "clapping"}
-AUDIO_STORE_DIR = BASE_DIR / "data" / "audio"
 LAST_AUDIO_CONTEXT: Dict[str, Any] = {}
 
 _HALLUCINATION_PHRASES = {
@@ -175,22 +174,17 @@ def _filter_asr_segments(segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return [seg for seg in (segments or []) if not _is_nonlexical_asr_hallucination(seg.get("text", ""))]
 
 
-def _session_audio_path(session_id: int) -> Path:
-    return AUDIO_STORE_DIR / f"session_{int(session_id)}.wav"
-
-
-def _save_session_audio(session_id: int, samples: np.ndarray, sr: int = 16000) -> None:
-    try:
-        AUDIO_STORE_DIR.mkdir(parents=True, exist_ok=True)
-        clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
-        pcm16 = (clipped * 32767.0).astype(np.int16)
-        with wave.open(str(_session_audio_path(session_id)), "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(int(sr))
-            wf.writeframes(pcm16.tobytes())
-    except Exception:
-        pass
+def _samples_to_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+    """Encode normalized mono float samples into in-memory 16-bit PCM WAV bytes."""
+    buf = io.BytesIO()
+    clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+    pcm16 = (clipped * 32767.0).astype(np.int16)
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sr))
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
 
 app = FastAPI(
     title="SonicCaption API",
@@ -407,28 +401,35 @@ def _run_multimodal_core(
     denoise_info = spectral_subtraction_denoise(raw_samples, sr=sample_rate)
     active_samples = denoise_info["denoised"] if denoise else raw_samples
 
-    vad_segments = detect_speech(active_samples, sample_rate)
+    # Preserve natural punctuation and word boundaries for Whisper & Silero VAD on clean speech;
+    # feed spectral-subtracted speech only when genuine stationary room/fan noise is present.
+    noise_floor_rms = float(denoise_info.get("noise_floor_rms", 0.0))
+    sample_p95 = float(np.percentile(np.abs(raw_samples), 95)) if raw_samples.size else 0.0
+    has_stationary_noise = noise_floor_rms >= 0.015 and sample_p95 < noise_floor_rms * 5.0
+    asr_samples = active_samples if (denoise and has_stationary_noise) else raw_samples
+
+    vad_segments = detect_speech(asr_samples, sample_rate)
     vad_ratio = compute_speech_ratio(vad_segments, duration)
 
     t_asr = time.perf_counter()
     asr_wav_path = wav_path
     temp_asr_paths: List[str] = []
-    if denoise and vad_segments:
+    if denoise and has_stationary_noise and vad_segments:
         import soundfile as sf
         fd_asr, asr_wav_path = tempfile.mkstemp(suffix=".wav")
         os.close(fd_asr)
         temp_asr_paths.append(asr_wav_path)
         sf.write(asr_wav_path, active_samples, sample_rate, subtype="PCM_16")
     try:
-        raw_speech, speech_source, detected_lang, asr_warnings = _transcribe_with_vad_fallback(asr_wav_path, vad_segments, active_samples)
+        raw_speech, speech_source, detected_lang, asr_warnings = _transcribe_with_vad_fallback(asr_wav_path, vad_segments, asr_samples)
     finally:
         _cleanup_files(temp_asr_paths)
     asr_time_ms = round((time.perf_counter() - t_asr) * 1000, 1)
 
-    pitch_stats = estimate_pitch_contour(active_samples, sr=sample_rate)
+    pitch_stats = estimate_pitch_contour(asr_samples, sr=sample_rate)
     sentence_speech = split_sentences_with_words(raw_speech, vad_segments=vad_segments)
-    diarized_speech = diarize_speakers(active_samples, sentence_speech, sr=sample_rate, max_speakers=4)
-    prosody_speech = analyze_segment_prosody(active_samples, diarized_speech, sr=sample_rate)
+    diarized_speech = diarize_speakers(asr_samples, sentence_speech, sr=sample_rate, max_speakers=4)
+    prosody_speech = analyze_segment_prosody(asr_samples, diarized_speech, sr=sample_rate)
 
     # When speech is present, the quietest non-speech frames measure the ambient room/fan floor
     room_baseline = 0.0
@@ -571,6 +572,7 @@ def health():
         "status": "ok",
         "mode": "live" if HAS_LIVE_MODEL else "mock",
         "model": os.environ.get("SOUND_MODEL_SOURCE", "soniccaption-esc50-resnet18"),
+        "database": session_store.get_database_info() if HAS_LIVE_MODEL else {"backend": "none"},
         "groq_configured": bool(os.environ.get("GROQ_API_KEY")),
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
         "import_error": LIVE_IMPORT_ERROR,
@@ -646,6 +648,7 @@ async def analyze_audio(
         session_id = None
         saved_reminders: List[Dict[str, Any]] = []
         if save_log:
+            audio_wav_bytes = _samples_to_wav_bytes(res["raw_samples"], res["sample_rate"])
             session_id = session_store.save_session(
                 filename=file.filename or "recording.wav",
                 source_type=source_type,
@@ -658,8 +661,9 @@ async def analyze_audio(
                 summary=insights["summary"],
                 timeline=res["timeline"],
                 metrics=metrics,
+                audio_bytes=audio_wav_bytes,
+                audio_sample_rate=int(res["sample_rate"]),
             )
-            _save_session_audio(session_id, res["raw_samples"], res["sample_rate"])
             for rem in insights["reminders"]:
                 saved_reminders.append(
                     session_store.add_reminder(
@@ -732,12 +736,12 @@ async def query_audio_dtw(
     target_samples = None
     target_name = LAST_AUDIO_CONTEXT.get("filename", "")
     if session_id is not None:
-        audio_p = _session_audio_path(session_id)
-        if audio_p.is_file():
-            loaded_t = load_audio(str(audio_p), target_sr=16000, to_mono=True, normalize_peak=False)
+        audio_rec = session_store.get_session_audio(session_id)
+        if audio_rec and audio_rec.get("audio_bytes"):
+            loaded_t = load_audio(audio_rec["audio_bytes"], target_sr=16000, to_mono=True, normalize_peak=False)
             target_samples = loaded_t.samples
             sess_obj = session_store.get_session(session_id)
-            target_name = sess_obj["filename"] if sess_obj else audio_p.name
+            target_name = sess_obj["filename"] if sess_obj else f"session_{int(session_id)}.wav"
     if target_samples is None:
         target_samples = LAST_AUDIO_CONTEXT.get("active_samples")
     if target_samples is None or len(target_samples) < 800:
@@ -873,6 +877,7 @@ async def voice_agent_turn(
         # text-only queries about existing files do not pollute the audio file library.
         sid = session_id or 0
         if file is not None:
+            audio_wav_bytes = _samples_to_wav_bytes(raw_audio_for_store, 16000) if raw_audio_for_store is not None else None
             sid = session_store.save_session(
                 filename=filename,
                 source_type="voice_agent",
@@ -886,9 +891,9 @@ async def voice_agent_turn(
                 agent_reply=turn["reply"],
                 timeline=timeline,
                 metrics={"sound_events": sound_events, "pitch_stats": pitch_stats, "provider": turn["provider"]},
+                audio_bytes=audio_wav_bytes,
+                audio_sample_rate=16000,
             )
-            if raw_audio_for_store is not None:
-                _save_session_audio(sid, raw_audio_for_store, 16000)
 
         saved_reminders = [
             session_store.add_reminder(
@@ -1064,8 +1069,6 @@ def get_sessions(
 ):
     excl = None if include_agent else ("voice_agent",)
     sessions = session_store.list_sessions(search=search, limit=limit, exclude_source_types=excl)
-    for s in sessions:
-        s["has_audio"] = _session_audio_path(s["id"]).is_file()
     return {"sessions": sessions}
 
 
@@ -1086,7 +1089,7 @@ def get_session_detail(session_id: int):
         "duration": match["duration"],
         "sample_rate": 16000,
         "mode": "live",
-        "has_audio": _session_audio_path(match["id"]).is_file(),
+        "has_audio": bool(match.get("has_audio", False)),
         "summary": match.get("summary", ""),
         "action_items": metrics.get("action_items", []),
         "meeting_scenario": metrics.get("meeting_scenario", {}),
@@ -1101,12 +1104,12 @@ def get_session_detail(session_id: int):
 
 @app.get("/api/v1/sessions/{session_id}/audio")
 def get_session_audio(session_id: int):
-    p = _session_audio_path(session_id)
-    if not p.is_file():
+    audio_rec = session_store.get_session_audio(session_id)
+    if not audio_rec or not audio_rec.get("audio_bytes"):
         raise HTTPException(status_code=404, detail="Stored audio not available for this session")
     return Response(
-        content=p.read_bytes(),
-        media_type="audio/wav",
+        content=audio_rec["audio_bytes"],
+        media_type=audio_rec.get("mime_type") or "audio/wav",
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1199,7 +1202,6 @@ def save_live_radar_session(payload: Dict[str, Any] = Body(...)):
 def remove_session(session_id: int):
     if not session_store.delete_session(session_id):
         raise HTTPException(status_code=404, detail="Session not found")
-    _session_audio_path(session_id).unlink(missing_ok=True)
     return {"deleted": True, "id": session_id}
 
 

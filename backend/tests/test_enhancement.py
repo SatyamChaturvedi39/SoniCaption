@@ -420,3 +420,56 @@ def test_meeting_siren_exclusion_and_clapping_merge(tmp_path, monkeypatch):
     res = c.post("/api/v1/watch/chunk", files={"file": ("siren.wav", buf.getvalue(), "audio/wav")}, data={"denoise": "false"}).json()
     assert all(e["label"] != "siren" for e in res["events"])
     assert res["urgent_alert"] is None
+
+
+def test_coalesces_unpunctuated_mid_sentence_splits():
+    from soniccaption.algorithms.enhancement import split_sentences_with_words
+
+    # Consecutive unpunctuated Whisper chunks cut mid-sentence across tiny gaps must coalesce cleanly
+    raw_chunks = [
+        {
+            "start": 8.92,
+            "end": 10.42,
+            "text": "now this part of the audio I",
+            "words": [
+                {"word": "now", "start": 8.92, "end": 9.10},
+                {"word": "this", "start": 9.10, "end": 9.35},
+                {"word": "part", "start": 9.35, "end": 9.60},
+                {"word": "of", "start": 9.60, "end": 9.75},
+                {"word": "the", "start": 9.75, "end": 9.90},
+                {"word": "audio", "start": 9.90, "end": 10.20},
+                {"word": "I", "start": 10.20, "end": 10.42},
+            ],
+        },
+        {
+            "start": 10.42,
+            "end": 12.60,
+            "text": "will not use noise reduction let's see how it",
+            "words": [
+                {"word": "will", "start": 10.42, "end": 10.60},
+                {"word": "not", "start": 10.60, "end": 10.80},
+                {"word": "use", "start": 10.80, "end": 11.00},
+                {"word": "noise", "start": 11.00, "end": 11.20},
+                {"word": "reduction", "start": 11.20, "end": 11.60},
+                {"word": "let's", "start": 11.75, "end": 12.00},
+                {"word": "see", "start": 12.00, "end": 12.20},
+                {"word": "how", "start": 12.20, "end": 12.40},
+                {"word": "it", "start": 12.40, "end": 12.60},
+            ],
+        },
+        {
+            "start": 12.60,
+            "end": 14.82,
+            "text": "checks everything",
+            "words": [
+                {"word": "checks", "start": 12.60, "end": 13.40},
+                {"word": "everything", "start": 13.40, "end": 14.82},
+            ],
+        },
+    ]
+    out = split_sentences_with_words(
+        raw_chunks,
+        vad_segments=[{"start": 8.8, "end": 11.75}, {"start": 11.83, "end": 12.71}, {"start": 13.27, "end": 14.9}],
+    )
+    assert len(out) == 1
+    assert out[0]["text"] == "now this part of the audio I will not use noise reduction let's see how it checks everything"

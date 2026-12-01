@@ -125,12 +125,13 @@ def _read_labels(path: Path) -> list[str]:
     return [mapping[str(i)] for i in range(len(mapping))]
 
 
-def _resolve_dir(model_dir: str | Path | None) -> Path:
+def _resolve_dir(model_dir: str | Path | None, model_source: str | None = None) -> Path:
     if model_dir:
         return Path(model_dir)
     if os.environ.get("SOUND_MODEL_DIR"):
         return Path(os.environ["SOUND_MODEL_DIR"])
-    if os.environ.get("SOUND_MODEL_SOURCE", "").lower() == "hf-cnn":
+    src = (model_source or os.environ.get("SOUND_MODEL_SOURCE", "")).strip().lower()
+    if src == "hf-cnn":
         from huggingface_hub import snapshot_download
         return Path(snapshot_download(HF_CNN_REPO, revision=HF_CNN_REVISION,
                                       allow_patterns=["model.pt", "config.json", "labels.json"]))
@@ -161,9 +162,9 @@ def _load(model_dir: str) -> SoundModel:
     return SoundModel(net=net, kind=kind, labels=labels, sample_rate=int(cfg["sample_rate"]), name=name, config=cfg)
 
 
-def load_sound_model(model_dir: str | Path | None = None) -> SoundModel:
-    """Load (and cache) the sound model. Default: the team ResNet in services/weights/."""
-    return _load(str(_resolve_dir(model_dir).resolve()))
+def load_sound_model(model_dir: str | Path | None = None, model_source: str | None = None) -> SoundModel:
+    """Load (and cache) the sound model. Default: Member 1's ResNet-18 in services/weights/; or 'hf-cnn' for Member 2's CNN."""
+    return _load(str(_resolve_dir(model_dir, model_source=model_source).resolve()))
 
 
 # =============================================================== inference
@@ -190,19 +191,107 @@ def classify_audio_window(audio: np.ndarray, sample_rate: int, model: SoundModel
     return [{"label": m.labels[i], "score": round(float(p[i]), 4)} for i in np.argsort(-p)]
 
 
+def _window_acoustics(seg: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    """Compute (rms, p95_rms, dynamic_range_db, sfm, silence_frac, hf_ratio) for smart event validation."""
+    rms = float(np.sqrt(np.mean(seg ** 2))) if seg.size else 0.0
+    if seg.size < 400:
+        return rms, rms, 0.0, 1.0, 1.0, 0.0
+    frame_len, hop = 400, 160
+    n_frames = 1 + (seg.size - frame_len) // hop
+    idx = np.arange(frame_len)[None, :] + (np.arange(n_frames) * hop)[:, None]
+    frames = seg[idx]
+    f_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    p15 = float(np.percentile(f_rms, 15))
+    p95 = float(np.percentile(f_rms, 95))
+    dyn_db = float(20.0 * np.log10((p95 + 1e-9) / (p15 + 1e-9)))
+    sil_frac = float(np.mean(f_rms < 0.004))
+
+    win = np.hanning(frame_len).astype(np.float32)
+    spec_pow = np.abs(np.fft.rfft(frames * win[None, :], n=512, axis=1)) ** 2 + 1e-12
+    freqs = np.fft.rfftfreq(512, 1.0 / 16000)
+    active_rows = f_rms >= max(0.003, 0.25 * p95)
+    active_spec = spec_pow[active_rows] if np.any(active_rows) else spec_pow
+
+    hi_mask = freqs >= 3000.0
+    hf_ratio = float(np.median(np.sum(active_spec[:, hi_mask], axis=1) / np.maximum(np.sum(active_spec, axis=1), 1e-12)))
+
+    sub_spec = spec_pow[:, 3:]  # ignore sub-90 Hz fan motor/AC rumble when measuring flatness
+    geo_mean = np.exp(np.mean(np.log(sub_spec), axis=1))
+    arith_mean = np.mean(sub_spec, axis=1)
+    sfm = float(np.median(geo_mean / np.maximum(arith_mean, 1e-12)))
+    return rms, p95, dyn_db, sfm, sil_frac, hf_ratio
+
+
+def _is_stationary_ambient_prediction(
+    label: str,
+    score: float,
+    rms: float,
+    p95_rms: float,
+    dyn_db: float,
+    sfm: float,
+    clip_floor_rms: float,
+    baseline_rms: float = 0.0,
+    sil_frac: float = 0.0,
+    hf_ratio: float = 0.0,
+) -> bool:
+    """Reject closed-set CNN guesses triggered by quiet room noise, steady fan airflow, or silent edge cliffs."""
+    # Quiet standalone ESC-50 / clean clips with high dynamic impulse burst (e.g. distant clapping/tapping) need lower floor
+    if baseline_rms < 0.008 and dyn_db >= 14.0 and score >= 0.60 and label in ("clapping", "door_wood_knock", "desk_tapping", "desk_banging", "footsteps"):
+        rms_floor = 0.004
+        peak_floor = 0.0085
+    else:
+        rms_floor = max(0.016, 1.6 * baseline_rms)
+        peak_floor = max(0.025, 2.2 * baseline_rms)
+
+    if rms < rms_floor and p95_rms < peak_floor:
+        return True
+    eff_clip_floor = max(clip_floor_rms, baseline_rms, 1e-6)
+    prom_db = float(20.0 * np.log10((p95_rms + 1e-9) / eff_clip_floor))
+
+    if label == "rain":
+        # Real rain is sustained and clean-floor; reject moderate indoor fan hum when calibrated fan baseline exists
+        is_clean_rain = (baseline_rms < 0.015) and (rms >= 0.045) and (score >= 0.85) and (dyn_db < 8.5)
+        is_heavy_downpour = (rms >= max(0.070, 2.5 * baseline_rms)) and (score >= 0.85) and (dyn_db < 6.0)
+        return not (is_clean_rain or is_heavy_downpour)
+
+    if label == "clapping":
+        # Clapping / footsteps / impacts carry real dynamic onset range (dyn_db >= 4.0 dB);
+        # reject flat continuous background noise (steady rain, fan airflow, continuous hum).
+        return not (
+            (dyn_db >= 4.0 or prom_db >= 4.0)
+            and rms >= max(0.004 if baseline_rms < 0.008 and dyn_db >= 14.0 else 0.018, 1.6 * baseline_rms)
+            and score >= 0.60
+            and sfm < 0.45
+        )
+
+    if label == "glass_breaking":
+        # Genuine shattering glass carries sustained >3kHz energy and coherent bursts (not dead-silent onset cliffs)
+        if hf_ratio < 0.25 or sfm > 0.22 or p95_rms < max(0.025, 1.8 * baseline_rms):
+            return True
+
+    if label == "siren":
+        return sfm > 0.08 or p95_rms < max(0.030, 2.0 * baseline_rms)
+
+    if label in ("laughing", "giggling", "coughing", "sneezing", "scoffing"):
+        # Allow discrete short coughs/giggles/laughs inside 2s windows while rejecting continuous dead silence or white noise
+        if sil_frac >= 0.90 or sfm >= 0.48 or p95_rms < max(peak_floor, 1.8 * baseline_rms):
+            return True
+
+    # Transient / modulated classes
+    is_transient = (dyn_db >= 5.2 or prom_db >= 5.2) and p95_rms >= max(peak_floor, 1.8 * baseline_rms)
+    is_clear_tonal_burst = sfm < 0.14 and p95_rms >= max(peak_floor, 1.6 * eff_clip_floor)
+    return not (is_transient or is_clear_tonal_burst)
+
+
 def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2.0, hop_s: float = 0.5,
-                        threshold: float = 0.5, silence_rms: float = 1e-3,
-                        model: SoundModel | None = None) -> list[dict]:
-    """Slide a window over the clip and return sound events (raw: merging/fusion happens in timeline.fusion).
-
-    The default 2 s window (0.5 s hop) was chosen on the demo clip: 1 s windows gave too little context for a model
-    trained on 5 s clips, while 3-5 s windows smeared events into their neighbours.
-
-    Windows quieter than `silence_rms` are skipped because the model has no "silence" class, and predictions
-    below `threshold` are dropped because a closed-set model gives *some* label to every input.
-    Consecutive windows with the same label are joined. Timestamps are window-level approximations.
-    """
-    m = model or load_sound_model()
+                        threshold: float = 0.5, silence_rms: float = 0.003,
+                        model: SoundModel | None = None, ignore_ambient: bool = False,
+                        baseline_rms: float = 0.0, model_source: str | None = None,
+                        exclude_labels: set[str] | tuple[str, ...] | None = None,
+                        label_remap: dict[str, str] | None = None,
+                        meeting_percussive_rules: bool = False) -> list[dict]:
+    """Slide a window over the clip and return sound events (raw: merging/fusion happens in timeline.fusion)."""
+    m = model or load_sound_model(model_source=model_source)
     sr = m.sample_rate
     x = _mono_resampled(audio, sample_rate, sr)
     if x.size == 0:
@@ -211,13 +300,55 @@ def detect_sound_events(audio: np.ndarray, sample_rate: int, window_s: float = 2
     starts = list(range(0, max(x.size - W, 0) + 1, H))
     if x.size > W and starts[-1] + W < x.size:
         starts.append(x.size - W)                          # cover the tail
+
+    acoustics = [_window_acoustics(x[s:s + W]) for s in starts]
+    clip_floor_rms = float(np.percentile([a[1] for a in acoustics], 15)) if acoustics else 0.0
+    eff_silence = max(silence_rms, baseline_rms * 1.15) if ignore_ambient and baseline_rms > 0 else silence_rms
+    excluded = {str(lbl).strip().lower() for lbl in (exclude_labels or ())}
+    remap = {str(k).strip().lower(): str(v).strip() for k, v in (label_remap or {}).items()}
+
     events: list[dict] = []
-    for s in starts:
+    for s, (rms, p95_rms, dyn_db, sfm, sil_frac, hf_ratio) in zip(starts, acoustics):
         seg = x[s:s + W]
-        if float(np.sqrt(np.mean(seg ** 2))) < silence_rms:
+        if rms < eff_silence:
             continue
-        top = classify_audio_window(seg, sr, m)[0]
+        ranked = classify_audio_window(seg, sr, m)
+        # Pool probabilities cleanly across remapped percussive classes (e.g. footsteps + desk_banging -> clapping)
+        # and exclude unwanted labels (e.g. siren) while keeping 'speech' negative guard intact.
+        pooled: dict[str, float] = {}
+        for item in ranked:
+            raw_lbl = str(item["label"]).strip()
+            low_lbl = raw_lbl.lower()
+            if low_lbl in excluded:
+                continue
+            tgt_lbl = remap.get(low_lbl, raw_lbl)
+            pooled[tgt_lbl] = pooled.get(tgt_lbl, 0.0) + float(item["score"])
+        if not pooled:
+            continue
+        best_label, best_score = max(pooled.items(), key=lambda kv: kv[1])
+        if best_label.lower() == "speech":
+            continue
+        # Close-mic hand clapping carries diffuse HF slap energy (hf >= 0.014, sfm >= 0.022),
+        # whereas wooden desk taps/knocks concentrate energy below 3 kHz (hf <= 0.004, sfm <= 0.015).
+        if meeting_percussive_rules and best_label in ("desk_tapping", "door_wood_knock"):
+            if hf_ratio >= 0.014 and sfm >= 0.022 and pooled.get("clapping", 0.0) >= 0.08:
+                best_label = "clapping"
+                best_score = max(best_score, pooled.get("clapping", 0.0))
+        top = {"label": best_label, "score": min(1.0, round(best_score, 4))}
         if top["score"] < threshold:
+            continue
+        if ignore_ambient and _is_stationary_ambient_prediction(
+            top["label"],
+            float(top["score"]),
+            rms,
+            p95_rms,
+            dyn_db,
+            sfm,
+            clip_floor_rms,
+            baseline_rms=baseline_rms,
+            sil_frac=sil_frac,
+            hf_ratio=hf_ratio,
+        ):
             continue
         st, en = round(s / sr, 2), round(min(s + W, x.size) / sr, 2)
         if events and events[-1]["label"] == top["label"] and st <= events[-1]["end"]:

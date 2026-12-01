@@ -12,17 +12,19 @@
   "classes": [
     "clapping",
     "coughing",
-    "dog",
-    "door_wood_knock",
-    "footsteps",
+    "desk_tapping",
+    "giggling",
     "glass_breaking",
-    "laughter",
-    "rain",
-    "siren",
-    "sneezing"
+    "keyboard_typing",
+    "laughing",
+    "scoffing",
+    "sneezing",
+    "speech"
   ],
-  "best_val_accuracy": 93.06,
-  "macro_f1_score": 0.837,
+  "best_val_accuracy": 88.68,
+  "test_accuracy": 83.39,
+  "macro_f1_score": 0.825,
+  "baseline_cnn_test_accuracy": 69.1,
   "total_params": 11237194,
-  "training_epochs": 25
+  "training_epochs": 30
 }

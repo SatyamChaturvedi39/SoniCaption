@@ -62,9 +62,13 @@ frontend/build/
 # Datasets and Large Audio / Model Weights
 data/raw/
 data/ESC-50/
+backend/data/
+*.db
+*.sqlite*
 ESC-50/
 *.tar.gz
 *.zip
+!SonicCaption_CIA_III_LaTeX_Report.zip
 *.pth
 *.ckpt
 *.onnx

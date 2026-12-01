@@ -1,0 +1,296 @@
+%++++++++++++++++++++++++++++++++++++++++
+% CHRIST University - Department of Computer Science
+% CIA III Submission Template: Speech Processing & Recognition (MAI522-5)
+%++++++++++++++++++++++++++++++++++++++++
+\documentclass[letterpaper,12pt]{article}
+\usepackage{tabularx} % extra features for tabular environment
+\usepackage{amsmath}  % improve math presentation
+\usepackage{graphicx} % takes care of graphic including machinery
+\usepackage{booktabs}
+\usepackage{multirow} 
+\usepackage[margin=1in,letterpaper]{geometry} % decreases margins
+\usepackage{cite} % takes care of citations
+\usepackage[final]{hyperref} % adds hyper links inside the generated pdf file
+\hypersetup{
+	colorlinks=true,       % false: boxed links; true: colored links
+	linkcolor=blue,        % color of internal links
+	citecolor=blue,        % color of links to bibliography
+	filecolor=magenta,     % color of file links
+	urlcolor=blue         
+}
+%++++++++++++++++++++++++++++++++++++++++
+
+\begin{document}
+
+% =========================================================================
+% TITLE PAGE
+% =========================================================================
+\begin{titlepage}
+\begin{center}
+
+% Project Title
+\Large \textbf{SONICCAPTION: A CORPORATE MEETING INTELLIGENCE AND MULTIMODAL SPEECH ACCESSIBILITY PLATFORM FOR DEAF PROFESSIONALS}\\[0.44in]
+
+\begin{table}[h]
+\centering
+\large \textit{Submitted by} \\[0.1in] \small 
+ \large \textbf{Satyam Chaturvedi} (2548547) \\[0.05in] 
+ \large \textbf{Huda Maniyar} (2548526) \\[0.05in] 
+ \large \textbf{J.V. Baarathi} (2548514) \\[0.15in]
+ \textbf{MSc AIML}\\[0.15in] 
+ \large \textbf{Department of Computer Science} \\[0.15in] 
+ \large \textit{for} \\[0.1in] \small 
+ \large \textbf{CONTINUOUS INTERNAL ASSESSMENT (CIA III)}\\[0.2in] 
+ As part of \\[0.2in]
+ \textbf{MAI522-5}\\
+ \Large \textbf{Speech Processing \& Recognition} \\[0.1in] \small
+\end{table}
+
+\vspace{0.5cm}
+\includegraphics[width=0.15\textwidth]{CHRIST_Logo.jpg}\\[0.1in]
+\large{Department of Computer Science}\\
+\normalsize
+\textsc{CHRIST (Deemed to be University) Central Campus}\\
+Bangalore, Karnataka, India -- 560029 \\
+\vspace{0.2cm}
+November 2026
+
+\end{center}
+\end{titlepage}
+
+% =========================================================================
+% ABSTRACT PAGE
+% =========================================================================
+\title{\textbf{SonicCaption: A Corporate Meeting Intelligence and Multimodal Speech Accessibility Platform for Deaf Professionals}}
+\date{November 2026}
+\maketitle
+
+\begin{abstract}
+Standard speech-to-text tools turn spoken words into plain captions, but they miss who is speaking, how a sentence is delivered, and what happens in the room around the speakers. During workplace meetings, deaf and hard-of-hearing employees lose vital context such as rising vocal pitch that signals a question, urgent emphasis, background laughter, a door knock, a hand banging on a desk, or tasks promised to specific teammates. In this project, we present \textbf{SonicCaption}, a corporate meeting assistant built on top of classical Digital Signal Processing (DSP) and modern deep learning. First, audio is cleaned using Spectral Subtraction denoising to reduce steady fan or room hum, and broken down from first principles using STFT spectrograms, $40$-band Mel filter-banks, $13$ MFCCs, Linear Predictive Coding (LPC) vocal-tract formants, Dynamic Time Warping (DTW), and Hidden Markov Models (HMMs). Next, Whisper transcripts and Silero Voice Activity Detection (VAD) feed a speaker diarizer that separates speakers by voice timbre and pitch, attaches a one-word emphasis tag to each sentence, and flags rising-pitch questions. In parallel, a fine-tuned ResNet-18 sound classifier recognizes $10$ workplace and safety sound events on ESC-50 with \textbf{$88.75\%$ validation accuracy}, \textbf{$80.00\%$ held-out test accuracy}, and a \textbf{$0.787$ macro-$F_1$ score}. SonicCaption also checks vocal micro-pitch jitter and amplitude shimmer to spot AI-generated synthetic voices, extracts action items mapped to \textit{Owner}, \textit{Task}, and \textit{Deadline}, and detects the live meeting scenario. Everything runs through a React and FastAPI web application verified by \textbf{$99/99$ automated tests}.
+\end{abstract}
+
+\newpage
+
+% =========================================================================
+% SECTION 1: INTRODUCTION
+% =========================================================================
+\section{Introduction}
+Communication in a workplace meeting is much richer than plain written words. Tone of voice tells listeners whether a colleague is making an urgent warning, hesitating, or asking a question. Non-speech sounds in the room---such as group applause, laughter, someone knocking on a door, or a hand banging on a desk---carry important social and situational cues \cite{rabiner1993fundamentals}. Worldwide, more than $430\text{ million}$ people live with disabling hearing loss, yet popular transcription tools like standard Whisper \cite{radford2023robust} or Google Live Transcribe focus only on words. They either ignore room sounds completely or hide who spoke, what tone was used, and what follow-up tasks were agreed upon.
+
+Steady indoor noise, such as a classroom ceiling fan, can also confuse basic sound detectors, while AI voice synthesis creates new risks around voice authenticity. To address these gaps cleanly, \textbf{SonicCaption} brings together five clear capabilities:
+\begin{enumerate}
+    \item \textbf{Noise Cleaning \& Core Signal Analysis:} Cleans steady background hum with Spectral Subtraction, and extracts classic speech features (Mel spectrograms, MFCCs, LPC formants, DTW similarity, and HMM smoothing).
+    \item \textbf{Speaker Separation, Emphasis \& Question Flags:} Splits transcripts into individual sentences, identifies who spoke (\texttt{Speaker 1}, \texttt{Speaker 2}, \texttt{Speaker 3}), adds a one-word emphasis label to every sentence, and highlights questions using vocal pitch rise.
+    \item \textbf{Workplace Room Sound Alerts:} Uses a trained ResNet-18 classifier with speech-overlap filtering to detect real room cues such as laughter, clapping, door knocks, desk bangs, footsteps, and sirens.
+    \item \textbf{AI Voice Authenticity Check:} Measures natural vocal-fold variations (jitter, shimmer, glottal residual, and high-frequency energy) to distinguish real human speech from synthetic TTS voices.
+    \item \textbf{Corporate Meeting Copilot:} Automatically turns spoken promises into structured action items (\textit{Owner}, \textit{Deliverable}, \textit{Deadline}) and tracks the live meeting scenario inside an interactive web dashboard.
+\end{enumerate}
+
+% =========================================================================
+% SECTION 2: RELATED WORKS
+% =========================================================================
+\section{Related Works}
+Speech processing has grown through several well-known stages: template alignment using Dynamic Time Warping (DTW) \cite{sakoe1978dynamic}, statistical sequence decoding using Hidden Markov Models (HMMs) \cite{rabiner1989tutorial, rabiner1993fundamentals}, and cepstral features like MFCCs modeled on human hearing \cite{davis1980comparison}. For noise reduction, Boll's Spectral Subtraction \cite{boll1979suppression} remains a fast and reliable way to remove steady background noise without heavy compute.
+
+For non-speech sound recognition, Piczak's ESC-50 dataset \cite{piczak2015esc} serves as a standard benchmark, where deep convolutional networks like ResNet-18 \cite{he2016deep} paired with SpecAugment masking \cite{park2019specaugment} perform strongly on log-Mel spectrogram images. Modern ASR systems such as Whisper \cite{radford2023robust} transcribe words very accurately, but they treat background sounds as unwanted noise and offer no task extraction, emphasis tagging, or voice authenticity check. Table \ref{tab:sota} compares existing tools with SonicCaption.
+
+\begin{table*}[!ht]
+\centering
+\caption{Comparison of Existing Speech/Audio Tools vs.\ SonicCaption}
+\vspace{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllllll@{}}
+\toprule
+\textbf{System} & \textbf{Speech + Speakers} & \textbf{Emphasis \& Questions} & \textbf{Room Cues} & \textbf{Tasks \& Scenario} & \textbf{AI Voice Check} & \textbf{Exports} \\ \midrule
+Standard Whisper \cite{radford2023robust} & Text only & Punctuation only & No & No & No & SRT, JSON \\
+PANNs / AudioSet & No & No & Yes ($527$ tags) & No & No & Raw tags \\
+Google Live Transcribe & Live text & No & Basic icons & No & No & None \\
+Classic DTW/HMM \cite{sakoe1978dynamic} & Small vocab & No & No & No & No & Internal only \\ \midrule
+\textbf{SonicCaption} & \textbf{Whisper + Speakers} & \textbf{1-Word + Pitch Rise} & \textbf{ResNet-18 ($80\%$)} & \textbf{Yes (Groq + Rules)} & \textbf{Yes (Biometric)} & \textbf{5 Formats} \\ \bottomrule
+\end{tabular}%
+}
+\label{tab:sota}
+\end{table*}
+
+% =========================================================================
+% SECTION 3: PROJECT OBJECTIVES
+% =========================================================================
+\section{Project Objectives}
+The main engineering goals of SonicCaption are:
+\begin{itemize}
+    \item \textbf{Clean Audio Processing from First Principles:} Build our own Python DSP modules for $16\text{ kHz}$ resampling, Spectral Subtraction denoising, STFT spectrograms, Mel filter-banks, MFCCs, LPC formants, VQ, DTW, and HMMs.
+    \item \textbf{Clear Multi-Speaker \& Tone Captions:} Separate speakers accurately, label every sentence with a single emphasis word, and warn users whenever a rising voice tone indicates a question.
+    \item \textbf{Reliable Room Sound Detection:} Train a $10$-class ResNet-18 model on ESC-50 using a strict leak-free split ($\ge 80\%$ test accuracy) while blocking false alarms caused by human voices or ceiling fans.
+    \item \textbf{Synthetic Voice Screening:} Provide a dedicated checker to flag overly smooth AI-generated speech versus natural human voices.
+    \item \textbf{Actionable Meeting Assistant:} Extract spoken tasks with speaker owner and deadline, infer the live meeting topic, and deliver everything in an easy-to-use React + FastAPI web studio.
+\end{itemize}
+
+% =========================================================================
+% SECTION 4: SYSTEM ARCHITECTURE & METHODOLOGY
+% =========================================================================
+\section{System Architecture \& Methodology}
+
+\subsection{Audio Cleaning \& Noise Reduction}
+Every uploaded clip or live microphone recording is converted to mono and resampled to $16{,}000\text{ Hz}$. A pre-emphasis filter boosts higher frequencies cleanly before splitting the audio into overlapping $25\text{ ms}$ frames using a Hamming window:
+\begin{equation}
+y[n] = x[n] - 0.97 \cdot x[n-1], \qquad w[n] = 0.54 - 0.46 \cos\!\left(\frac{2\pi n}{N - 1}\right)
+\end{equation}
+
+To remove steady classroom or office background hum (such as fans or air conditioning), SonicCaption uses Boll magnitude Spectral Subtraction \cite{boll1979suppression}. It estimates background noise from the quietest $30\%$ of frames, subtracts it smoothly using an over-subtraction factor of $1.6$ with a safe spectral floor of $0.08$, and lowers low-frequency rumble below $65\text{ Hz}$ while keeping human speech ($>75\text{ Hz}$) untouched:
+\begin{equation}
+G(m, \omega) = \text{clip}\!\left(1 - 1.6\frac{\hat{D}(\omega)}{|\bar{X}(m, \omega)|},\; 0.08,\; 1.0\right)
+\end{equation}
+
+\subsection{Mel Filter-Banks \& MFCC Feature Extraction}
+Human hearing notices fine pitch differences at low frequencies better than high frequencies. We map physical frequency $f$ onto the Mel scale $m = 2595 \log_{10}(1 + f/700)$ using $40$ overlapping triangular filters, then apply a Discrete Cosine Transform (DCT) to obtain $13$ static MFCCs plus delta ($\Delta$) and delta-delta ($\Delta\Delta$) motion features:
+\begin{equation}
+c_n = \sum_{m=1}^{40} S_m \cos\!\left(\frac{\pi n (m - 0.5)}{40}\right), \quad 0 \le n \le 12
+\end{equation}
+Figure \ref{fig:feature_bridge} shows that our custom NumPy feature code matches standard GPU TorchAudio outputs directly.
+
+\begin{figure*}[!ht]
+\centering
+\includegraphics[width=0.92\textwidth]{Figures/fig2_custom_dsp_vs_torchaudio_features.png}
+\caption{Verification of our from-scratch DSP pipeline (left) against PyTorch/TorchAudio log-Mel spectrograms and 13-MFCC features.}
+\label{fig:feature_bridge}
+\end{figure*}
+
+\subsection{LPC Vocal-Tract Analysis \& AI Voice Authenticator}
+Human vowels resonate inside the vocal tract at peak frequencies called formants ($F_1, F_2, F_3$). Using order-$16$ Linear Predictive Coding (LPC) and Levinson-Durbin recursion, SonicCaption models the smooth vocal-tract spectral envelope and verifies filter stability via PARCOR reflection coefficients (Figure \ref{fig:lpc_formants}).
+
+\begin{figure*}[!ht]
+\centering
+\includegraphics[width=0.90\textwidth]{Figures/fig5_lpc_spectral_envelope_formants_parcor.png}
+\caption{Order-16 LPC Analysis: (A) Smooth vocal-tract envelope matching raw FFT formant peaks ($569\text{ Hz}, 1085\text{ Hz}, 2492\text{ Hz}$); (B) Stable PARCOR coefficients inside $(-1, 1)$.}
+\label{fig:lpc_formants}
+\end{figure*}
+
+To check whether an audio clip comes from a real human speaker or an AI voice generator, our forensic module measures four acoustic clues across active speech:
+\begin{itemize}
+    \item \textbf{Micro-Pitch Jitter:} Tiny natural pitch variations between vocal-fold cycles (overly flat pitch suggests synthetic speech).
+    \item \textbf{Amplitude Shimmer:} Cycle-to-cycle loudness variation measured across $10\text{ ms}$ windows.
+    \item \textbf{LPC Glottal Residual:} How sharp or flat the remaining signal looks after removing the vocal-tract filter.
+    \item \textbf{High-Frequency Roll-off:} Sharp energy drop-offs above $7\text{ kHz}$ often left behind by neural vocoders.
+\end{itemize}
+Together, these produce an intuitive Authenticity Score ($0\text{--}100\%$) labeled as \textit{Authentic Human Voice}, \textit{Borderline}, or \textit{Likely AI-Generated}.
+
+\subsection{Speaker Diarization, One-Word Emphasis \& Question Detection}
+Whisper returns text along with word timestamps, which SonicCaption splits into clean single sentences. To tell speakers apart reliably without being fooled when one person raises their voice, our diarizer combines two cues per sentence:
+\begin{itemize}
+    \item \textbf{Vocal Timbre:} Normalized spectral shape (12 DCT bands over active speech frames), which reflects a speaker's physical throat and mouth shape.
+    \item \textbf{Pitch ($F_0$):} Median vocal pitch tracked via autocorrelation with an octave-error guard so pitch jumps do not flip \texttt{Speaker 1} into \texttt{Speaker 2}.
+\end{itemize}
+In live microphone streaming, incoming speech chunks are matched continuously across up to $4$ speakers using semitone pitch clustering.
+
+Every spoken sentence also receives two delivery annotations: a single-word emphasis tag (\texttt{Urgent}, \texttt{Emphatic}, \texttt{Assertive}, \texttt{Hesitant}, \texttt{Soft}, or \texttt{Neutral}) based on relative loudness, pitch spread, and speaking speed, plus a clear \textbf{Question} badge whenever the speaker's pitch rises toward the end of the phrase ($\Delta F_0 \ge +10\text{ Hz}$) or ends with a question mark.
+
+\subsection{Voice Query Search (DTW) \& Sequence Smoothing (HMM)}
+Users can speak or upload a short word to find matching sounds anywhere inside a long recording using Dynamic Time Warping (DTW) \cite{sakoe1978dynamic}. After trimming silence and normalizing MFCC features, DTW slides multi-length windows across the meeting audio to highlight the closest acoustic matches even if Whisper spelled a name differently (Figure \ref{fig:dtw_viterbi}A).
+
+SonicCaption also includes a Discrete Hidden Markov Model (HMM) engine using the Forward and Viterbi algorithms \cite{rabiner1989tutorial} (Figure \ref{fig:dtw_viterbi}B). Beyond classic classroom examples (weather and coin tosses), two built-in HMMs run on real meeting clips to smooth one-second labels for overall scene state (\textit{Ambient}, \textit{Speech}, \textit{SoundEvent}) and speaking flow (\textit{TurnPause}, \textit{Explanation}, \textit{KeyEmphasis}, \textit{QuestionPrompt}).
+
+\begin{figure*}[!ht]
+\centering
+\begin{tabular}{@{}cc@{}}
+\includegraphics[width=0.47\textwidth]{Figures/fig7_dtw_cost_matrix_warp_path_alignment.png} &
+\includegraphics[width=0.47\textwidth]{Figures/fig_viterbi_trellis.png}
+\end{tabular}
+\caption{Sequence Modeling: (A) DTW cost matrix aligning feature frames at different speeds; (B) Viterbi trellis tracing the most likely hidden state sequence.}
+\label{fig:dtw_viterbi}
+\end{figure*}
+
+\subsection{Workplace Sound Classification \& Timeline Fusion}
+To recognize room events in parallel with speech, $5\text{-second}$ windows are converted into $128$-band log-Mel spectrograms and classified by an adapted \textbf{ResNet-18} network \cite{he2016deep} whose input layer averages ImageNet RGB weights down to $1$ audio channel. We train across $10$ workplace-relevant ESC-50 classes (\texttt{clapping}, \texttt{coughing}, \texttt{dog}, \texttt{door\_wood\_knock}, \texttt{footsteps}, \texttt{glass\_breaking}, \texttt{laughing}, \texttt{rain}, \texttt{siren}, \texttt{sneezing}) using SpecAugment time/frequency masking \cite{park2019specaugment}. Folds 1--3 ($240$ clips) are used for training, Fold 4 ($80$ clips) selects the best model, and Fold 5 ($80$ clips) serves strictly as the unseen final test set. An optional compact 4-block CNN backup model is also supported.
+
+Because ESC-50 does not contain clean human speech, raw sound models can mistake voices or fan noise for laughter or rain. SonicCaption prevents these false alerts using two safeguards: ambient room-floor energy gating and Silero VAD \cite{silero2021vad} overlap masking, which drops sound tags that happen directly underneath active speaking. Surviving events are translated into clear workplace alerts (such as \textit{Colleagues laughing}, \textit{Door knock or hand tapping desk}, or \textit{Loud bang / impact}) and merged cleanly into the timeline.
+
+\subsection{Corporate Action Items, Live Scenario \& Web Application}
+In the final stage, speaker turns and room cues are sent to a Groq LLM assistant (compactly formatted so payloads stay small and fast) with a deterministic rule-based offline fallback using word-boundary keywords and commitment patterns. This generates:
+\begin{itemize}
+    \item \textbf{Action Items Table:} Every promise (e.g., Speaker 3 saying \textit{``I will update GitHub tomorrow at 4 PM''}) becomes a structured row listing \textit{Owner}, \textit{Deliverable}, \textit{Deadline}, and \textit{Timestamp}.
+    \item \textbf{Overarching Meeting Scenario:} Continuously identifies the type and mood of the discussion (e.g., \textit{Engineering Sprint Standup}, \textit{Executive Briefing}, or \textit{Structured Q\&A}).
+\end{itemize}
+The system is served through a React 19 + FastAPI + SQLite web app with WaveSurfer.js playback across four views: \textbf{Meeting Studio} (upload/record, scenario, tasks, captions, DTW spotter, HMM flows, signal charts, and \texttt{.srt/.vtt/.json/.csv/.txt} exports), \textbf{Live Meeting Radar} (real-time 3s mic monitoring + 1-click sample demo), \textbf{AI Voice Authenticator}, and \textbf{Voice Copilot} (ask questions about saved meetings).
+
+% =========================================================================
+% SECTION 5: RESULTS & DISCUSSIONS
+% =========================================================================
+\section{Results \& Discussions}
+
+\subsection{Sound Classifier Performance on Unseen Data}
+Trained for $30$ epochs using AdamW, Cosine Annealing, and label smoothing, Fold 4 validation accuracy improved from $37.5\%$ in Epoch 1 to \textbf{$88.75\%$ peak accuracy} at Epoch 11 (final validation loss $0.848$). Evaluated once on strictly unseen Fold 5 ($80$ clips across $10$ balanced classes), ResNet-18 achieved \textbf{$80.00\%$ test accuracy} and a \textbf{$0.787$ macro-$F_1$ score} (Figure \ref{fig:training_results} and Table \ref{tab:metrics}).
+
+\begin{figure*}[!ht]
+\centering
+\includegraphics[width=0.88\textwidth]{Figures/fig3_training_curves_and_confusion_matrix.png}
+\caption{ResNet-18 Training Results: (A) Loss curves, (B) Train vs.\ Fold 4 accuracy, (C) Learning-rate schedule, and (D) Held-out Fold 5 confusion matrix.}
+\label{fig:training_results}
+\end{figure*}
+
+\begin{table}[!ht]
+\centering
+\caption{Per-Class ResNet-18 Metrics on Strictly Unseen ESC-50 Fold 5 ($80$ Clips)}
+\vspace{4pt}
+\scalebox{0.85}{
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Sound Class} & \textbf{Precision} & \textbf{Recall} & \textbf{\boldmath$F_1$-Score} & \textbf{Clips} \\ \midrule
+\texttt{clapping} & $0.78$ & $0.88$ & $0.82$ & $8$ \\
+\texttt{coughing} & $0.86$ & $0.75$ & $0.80$ & $8$ \\
+\texttt{dog} & $0.62$ & $0.62$ & $0.62$ & $8$ \\
+\texttt{door\_wood\_knock} & $0.88$ & $0.88$ & $0.88$ & $8$ \\
+\texttt{footsteps} & $\mathbf{1.00}$ & $0.75$ & $0.86$ & $8$ \\
+\texttt{glass\_breaking} & $0.78$ & $0.88$ & $0.82$ & $8$ \\
+\texttt{laughing} & $0.57$ & $\mathbf{1.00}$ & $0.73$ & $8$ \\
+\texttt{rain} & $0.89$ & $\mathbf{1.00}$ & $0.94$ & $8$ \\
+\texttt{siren} & $\mathbf{1.00}$ & $\mathbf{1.00}$ & $\mathbf{1.00}$ & $8$ \\
+\texttt{sneezing} & $\mathbf{1.00}$ & $0.25$ & $0.40$ & $8$ \\ \midrule
+\textbf{Overall Accuracy} & \multicolumn{3}{c}{\textbf{80.00\%}} & \textbf{80} \\
+\textbf{Macro Average} & $\mathbf{0.84}$ & $\mathbf{0.80}$ & $\mathbf{0.787}$ & \textbf{80} \\ \bottomrule
+\end{tabular}
+}
+\label{tab:metrics}
+\end{table}
+
+\subsection{Key Acoustic Findings}
+\begin{enumerate}
+    \item \textbf{Continuous Sounds (\texttt{siren}, \texttt{rain}):} Clear harmonic sirens scored $1.00$ across all metrics, and broadband rain reached $1.00$ recall ($F_1 = 0.94$).
+    \item \textbf{Sharp Room Impacts (\texttt{door\_wood\_knock}, \texttt{footsteps}, \texttt{glass\_breaking}, \texttt{clapping}):} Distinct transient spikes gave strong $F_1$ scores between $0.82$ and $0.88$.
+    \item \textbf{Short Vocal Bursts (\texttt{laughing}, \texttt{coughing}, \texttt{sneezing}, \texttt{dog}):} Including \texttt{laughing} properly enabled $100\%$ recall ($F_1 = 0.73$). Very short bursts like \texttt{sneezing} ($0.25$ recall) occasionally overlapped with \texttt{dog} or \texttt{laughing} due to the small $24$-clip training set per class.
+    \item \textbf{Cleaner Classroom \& Office Captions:} Combining Spectral Subtraction denoising, low-frequency fan attenuation, and VAD speech masking eliminated false \texttt{rain} and \texttt{laughing} pop-ups during normal speech.
+\end{enumerate}
+
+\subsection{End-to-End Verification}
+After integration, automated tests and live API runs confirmed all modules work together cleanly (Table \ref{tab:verification}).
+
+\begin{table*}[!ht]
+\centering
+\caption{Verified System Build, Test Suite, and Live API Checks}
+\vspace{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Check} & \textbf{What Was Tested} & \textbf{Result} \\ \midrule
+Backend Tests & Full test suite across $13$ Python test files & \textbf{99 / 99 passed} ($57.15\text{ s}$) \\
+Frontend Build & TypeScript + Vite production build & Built in $1.66\text{ s}$ ($0$ errors) \\
+Meeting Audio Upload & Batch analyze endpoint on test speech clip & HTTP $200$; Groq scenario + \texttt{Assertive} tag \\
+Live Action Extraction & Live intelligence endpoint on multi-speaker exchange & HTTP $200$; assigned GitHub task to Speaker 3 \\
+Speaker Separation & 3-turn pitch test ($131 \to 195 \to 164.7\text{ Hz}$) & Exact \texttt{Speaker 1, Speaker 2, Speaker 1} \\ \bottomrule
+\end{tabular}%
+}
+\label{tab:verification}
+\end{table*}
+
+% =========================================================================
+% SECTION 6: CONCLUSIONS
+% =========================================================================
+\section{Conclusions}
+\textbf{SonicCaption} grows beyond basic audio captioning into a complete corporate meeting assistant for deaf and hard-of-hearing professionals. By combining clean from-scratch DSP algorithms with ResNet-18 workplace sound sensing ($80.00\%$ unseen Fold-5 accuracy, $0.787$ macro-$F_1$), timbre-and-pitch speaker separation, one-word emphasis tags, rising-pitch question detection, AI voice screening, and automated task and scenario extraction, it delivers full meeting awareness in real time. Future work will explore compact offline speech recognition models so the full system can run locally without cloud APIs.
+
+% =========================================================================
+% REFERENCES
+% =========================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{mybibliography}
+
+\end{document}

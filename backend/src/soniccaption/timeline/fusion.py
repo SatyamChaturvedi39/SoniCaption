@@ -30,14 +30,38 @@ SOUND_TAGS: dict[str, tuple[str, str]] = {
     "clapping": ("Clapping / Applause", "[Applause]"),
     "laughing": ("Laughter", "[Laughter]"),
     "laughter": ("Laughter", "[Laughter]"),
+    "giggling": ("Giggling / Chuckle", "[Giggling]"),
     "coughing": ("Coughing", "[Coughing]"),
     "sneezing": ("Sneezing", "[Sneezing]"),
     "footsteps": ("Footsteps", "[Footsteps]"),
     "door_wood_knock": ("Door knock", "[Door knock]"),
+    "desk_tapping": ("Desk tapping / Knock", "[Desk tapping]"),
+    "desk_banging": ("Desk banging / Thud", "[Desk banging]"),
+    "keyboard_typing": ("Keyboard typing", "[Keyboard typing]"),
+    "scoffing": ("Scoffing / Exhaling", "[Scoff]"),
     "glass_breaking": ("Glass breaking", "[Glass breaking]"),
     "siren": ("Siren", "[Siren]"),
     "dog": ("Dog barking", "[Dog barking]"),
     "rain": ("Rain", "[Rain]"),
+}
+
+WORKPLACE_CUES: dict[str, str] = {
+    "clapping": "Group applause / agreement cue",
+    "laughing": "Colleagues laughing — social mood cue",
+    "laughter": "Colleagues laughing — social mood cue",
+    "giggling": "Colleagues giggling / light chuckling — social mood cue",
+    "coughing": "Colleague coughing in room",
+    "sneezing": "Colleague sneezing in room",
+    "scoffing": "Disdainful scoff / exasperated sigh cue",
+    "footsteps": "Door / approach cue — footsteps nearby",
+    "door_wood_knock": "Attention cue — door knock or hand tapping desk",
+    "desk_tapping": "Attention cue — tapping on desk or wood knock",
+    "desk_banging": "High-impact cue — heavy banging / slam on desk",
+    "keyboard_typing": "Background distraction — keyboard typing audible",
+    "glass_breaking": "Sharp impact / loud bang on desk or surface",
+    "siren": "Emergency safety alert — siren detected",
+    "dog": "Outside distraction — dog barking",
+    "rain": "Heavy outdoor rain audible",
 }
 
 
@@ -114,16 +138,38 @@ def fuse_timeline(speech_segments: list[dict], sound_events: list[dict], vad_seg
         if vad_segments is not None and _covered(start, end, vad_segments) < cfg.min_vad_overlap:
             dropped.append({"item": s, "reason": "VAD found almost no speech here (possible ASR hallucination)"})
             continue
-        speech.append({"start": start, "end": end, "text": text, "words": s.get("words", [])})
+        speech_item = {"start": start, "end": end, "text": text, "words": s.get("words", [])}
+        for extra_k in (
+            "speaker",
+            "delivery_style",
+            "emphasis_tag",
+            "is_question",
+            "question_reason",
+            "mean_f0_hz",
+            "pitch_slope_hz",
+            "energy_ratio",
+            "speaking_rate_wps",
+        ):
+            if extra_k in s:
+                speech_item[extra_k] = s[extra_k]
+        speech.append(speech_item)
 
-    # 2. sound-event stream
+    # 2. sound-event stream: threshold filter, then suppress windows covered by speech BEFORE merging
+    # so a voice-misclassified window adjacent to silence/noise cannot poison a valid room event.
     kept = []
     for e in sound_events:
         thr = cfg.class_thresholds.get(e["label"], cfg.event_threshold)
         if e["confidence"] < thr:
             dropped.append({"item": e, "reason": f"confidence {e['confidence']:.2f} below threshold {thr:.2f}"})
         else:
-            kept.append({**e, "start": _clip(e["start"], cfg.duration), "end": _clip(e["end"], cfg.duration)})
+            ev_clipped = {**e, "start": _clip(e["start"], cfg.duration), "end": _clip(e["end"], cfg.duration)}
+            ratio = _covered(ev_clipped["start"], ev_clipped["end"], speech)
+            very_confident = cfg.keep_if_confidence is not None and ev_clipped["confidence"] >= cfg.keep_if_confidence
+            if cfg.overlap_policy == "suppress" and ratio >= cfg.speech_overlap_ratio and not very_confident:
+                dropped.append({"item": ev_clipped, "reason": f"{ratio:.0%} covered by speech (likely the voice, not a sound event)"})
+            else:
+                kept.append(ev_clipped)
+
     events = []
     for e in merge_events(kept, cfg.merge_gap_s):
         if e["end"] - e["start"] < cfg.min_event_s:
@@ -131,7 +177,7 @@ def fuse_timeline(speech_segments: list[dict], sound_events: list[dict], vad_seg
         else:
             events.append(e)
 
-    # 3. overlap with speech
+    # 3. final overlap annotation & guard on merged spans
     final_events = []
     for e in events:
         ratio = _covered(e["start"], e["end"], speech)
@@ -155,14 +201,39 @@ def fuse_timeline(speech_segments: list[dict], sound_events: list[dict], vad_seg
     final_events = sorted(resolved, key=lambda e: e["start"])
 
     # 4. merge and sort
-    items = [{"start": round(s["start"], 3), "end": round(s["end"], 3), "category": "speech", "label": "Speech",
-              "display_text": s["text"], "confidence": None, "source": speech_source,
-              "overlaps_speech": False, "words": s["words"]} for s in speech]
+    items = []
+    for s in speech:
+        sp_out = {
+            "start": round(s["start"], 3),
+            "end": round(s["end"], 3),
+            "category": "speech",
+            "label": s.get("speaker", "Speech"),
+            "display_text": s["text"],
+            "confidence": None,
+            "source": speech_source,
+            "overlaps_speech": False,
+            "words": s["words"],
+        }
+        for extra_k in (
+            "speaker",
+            "delivery_style",
+            "emphasis_tag",
+            "is_question",
+            "question_reason",
+            "mean_f0_hz",
+            "pitch_slope_hz",
+            "energy_ratio",
+            "speaking_rate_wps",
+        ):
+            if extra_k in s:
+                sp_out[extra_k] = s[extra_k]
+        items.append(sp_out)
     for e in final_events:
         label, tag = SOUND_TAGS.get(e["label"], (e["label"].replace("_", " ").title(),
                                                  f"[{e['label'].replace('_', ' ').title()}]"))
         items.append({"start": round(e["start"], 3), "end": round(e["end"], 3), "category": "sound_event",
-                      "label": label, "display_text": tag, "confidence": round(float(e["confidence"]), 3),
+                      "label": label, "display_text": tag,
+                      "confidence": round(float(e["confidence"]), 3),
                       "source": e.get("model", "sound-model"), "overlaps_speech": e["overlaps_speech"], "words": []})
     items.sort(key=lambda i: (i["start"], i["category"] != "speech", i["end"]))
     for n, it in enumerate(items, 1):

@@ -1,10 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23161614'/%3E%3Cpath d='M7 16h3l2-7 4 14 3-10 2 3h4' stroke='%23ffffff' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
-    <title>SonicCaption — Acoustic Event &amp; Speech Workbench</title>
+    <meta name="color-scheme" content="dark light" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2309090b' stroke='%233f3f46' stroke-width='1.5'/%3E%3Cpath d='M7 16h3l2.5-7 4 14 3.5-10 2.5 3H25' stroke='%2338bdf8' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E"
+    />
+    <title>SonicCaption — Acoustic Event & Speech Workbench</title>
+    <script>
+      ;(function () {
+        try {
+          var saved = localStorage.getItem('soniccaption_theme')
+          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark'
+          document.documentElement.setAttribute('data-theme', theme)
+        } catch (_) {
+          document.documentElement.setAttribute('data-theme', 'dark')
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion, MotionConfig } from 'framer-motion'
 import {
   Activity,
   AlertCircle,
@@ -81,9 +82,9 @@ export default function App() {
   const [drag, setDrag] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
-      return localStorage.getItem('soniccaption_theme') === 'dark' ? 'dark' : 'light'
+      return localStorage.getItem('soniccaption_theme') === 'light' ? 'light' : 'dark'
     } catch {
-      return 'light'
+      return 'dark'
     }
   })
 
@@ -101,23 +102,23 @@ export default function App() {
 
   const reloadMeta = (search = sessionSearch) => {
     getHealth().then(setHealth).catch(() => setHealth(null))
-    getSessions(search).then((r) => setSessions(r.sessions || [])).catch(() => {})
+    getSessions(search).then((r) => setSessions(r.sessions || [])).catch(() => { })
   }
 
   useEffect(() => { reloadMeta('') }, [])
   useEffect(() => {
     if (tab === 'workspace' || tab === 'agent') {
-      getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => {})
+      getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => { })
     }
   }, [tab])
   useEffect(() => {
-    const onFocus = () => getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => {})
+    const onFocus = () => getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => { })
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [sessionSearch])
   useEffect(() => {
     const id = window.setTimeout(() => {
-      getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => {})
+      getSessions(sessionSearch).then((r) => setSessions(r.sessions || [])).catch(() => { })
     }, 180)
     return () => clearTimeout(id)
   }, [sessionSearch])
@@ -282,317 +283,389 @@ export default function App() {
     ['guide', 'Deaf Professionals Guide', BookOpen],
   ]
 
+  const pageTransition = {
+    initial: { opacity: 0, y: 6 },
+    animate: { opacity: 1, y: 0 },
+    exit: { opacity: 0, y: -4 },
+    transition: { duration: 0.18, ease: [0.22, 1, 0.36, 1] as const },
+  }
+
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark"><AudioLines size={16} /></div>
-          <div><b>SonicCaption</b><small>Meeting Workspace</small></div>
-        </div>
-
-        <div className="nav-label">Workspace</div>
-        {nav.map(([id, label, Icon]) => (
-          <button key={id} className={`nav-item ${tab === id ? 'active' : ''}`} onClick={() => { setTab(id); setError('') }}>
-            <Icon size={15} />
-            <span>{label}</span>
-          </button>
-        ))}
-
-        <div className="sidebar-bottom">
-          <button className="secondary-btn" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setShowSpecs(true)}>
-            <Info size={13} /> Model Specs
-          </button>
-          <div className="status-line">
-            <span className={`status-dot ${isLive ? 'live' : ''}`} />
-            <span>{isLive ? 'Engine Online' : 'Offline Mode'}</span>
+    <MotionConfig reducedMotion="user">
+      <div className="app-shell">
+        <aside className="sidebar">
+          <div className="brand">
+            <div className="brand-mark"><AudioLines size={16} /></div>
+            <div><b>SonicCaption</b><small>Meeting Workspace</small></div>
           </div>
-          <div className="meta-line mono" style={{ fontSize: 10.5, paddingLeft: 4 }}>
-            {health?.groq_configured ? 'Groq Whisper v3' : 'Silero VAD fallback'}
-          </div>
-        </div>
-      </aside>
 
-      <main className="main">
-        <header className="topbar">
-          <div className="topbar-title">
-            <h1>{nav.find((n) => n[0] === tab)?.[1]}</h1>
-            <span className="topbar-sub">Speech captions, speaker tracking, room cues &amp; action items</span>
-          </div>
-          <div className="topbar-meta">
-            {activeSession && (
-              <span className="tag accent" title={`Active File #${activeSession.id}: ${activeSession.filename}`}>
-                <FileAudio size={12} /> {activeSession.filename}
-              </span>
-            )}
-            <span className="meta-line mono">{sessions.length} saved</span>
-            <button
-              type="button"
-              className="theme-toggle-btn"
-              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-              aria-label="Toggle light and dark theme"
-              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-            >
-              {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
-              <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+          <div className="nav-label">Workspace</div>
+          {nav.map(([id, label, Icon]) => {
+            const active = tab === id
+            return (
+              <button
+                key={id}
+                className={`nav-item ${active ? 'active' : ''}`}
+                data-motion-pill="true"
+                onClick={() => { setTab(id); setError('') }}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="sidebar-nav-pill"
+                    className="nav-active-pill"
+                    transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                  >
+                    <span className="nav-active-bar" />
+                  </motion.span>
+                )}
+                <Icon size={15} />
+                <span>{label}</span>
+              </button>
+            )
+          })}
+
+          <div className="sidebar-bottom">
+            <button className="secondary-btn" style={{ width: '100%', justifyContent: 'center' }} onClick={() => setShowSpecs(true)}>
+              <Info size={13} /> Model Specs
             </button>
+            <div className="status-line">
+              <span className={`status-dot ${isLive ? 'live' : ''}`} />
+              <span>{isLive ? 'Engine Online' : 'Offline Mode'}</span>
+            </div>
+            <div className="meta-line mono" style={{ fontSize: 10.5, paddingLeft: 4 }}>
+              {health?.groq_configured ? 'Groq Whisper v3' : 'Silero VAD fallback'}
+            </div>
           </div>
-        </header>
+        </aside>
 
-        {error && <div className="alert-bar"><AlertCircle size={16} />{error}<button onClick={() => setError('')}>Dismiss</button></div>}
+        <main className="main">
+          <header className="topbar">
+            <div className="topbar-title">
+              <h1>{nav.find((n) => n[0] === tab)?.[1]}</h1>
+              <span className="topbar-sub">Speech captions, speaker tracking, room cues &amp; action items</span>
+            </div>
+            <div className="topbar-meta">
+              {activeSession && (
+                <span className="tag accent" title={`Active File #${activeSession.id}: ${activeSession.filename}`}>
+                  <FileAudio size={12} /> {activeSession.filename}
+                </span>
+              )}
+              <span className="meta-line mono">{sessions.length} saved</span>
+              <button
+                type="button"
+                className="theme-toggle-btn"
+                onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+                aria-label="Toggle light and dark theme"
+                title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              >
+                {theme === 'light' ? <Moon size={13} /> : <Sun size={13} />}
+                <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+              </button>
+            </div>
+          </header>
 
-        {tab === 'workspace' && (
-          <div className="content">
-            {!result ? (
-              <>
-                <div className="panel">
-                  <div className="panel-header">
-                    <div className="seg-tabs">
-                      <button className={inputMode === 'upload' ? 'selected' : ''} onClick={() => { setInputMode('upload'); setFile(null); setAudioUrl('') }}><Upload size={14} /> Upload Audio</button>
-                      <button className={inputMode === 'record' ? 'selected' : ''} onClick={() => { setInputMode('record'); setFile(null); setAudioUrl('') }}><Mic size={14} /> Record Microphone</button>
-                    </div>
-                    <label className="toggle-chip">
-                      <input type="checkbox" checked={denoise} onChange={(e) => setDenoise(e.target.checked)} />
-                      Noise Reduction
-                    </label>
-                  </div>
+          {error && <div className="alert-bar"><AlertCircle size={16} />{error}<button onClick={() => setError('')}>Dismiss</button></div>}
 
-                  {inputMode === 'record' ? (
-                    <div className="record-box">
-                      <div className={`mic-badge ${recording ? 'live' : ''}`}><Mic size={22} /></div>
-                      <h3>{recording ? 'Recording Audio...' : file ? 'Recording Ready (16 kHz WAV)' : 'Capture Speech & Ambient Events'}</h3>
-                      <p className="muted" style={{ margin: '4px 0 0' }}>Speak naturally or produce foreground sounds (clapping, knocking, laughter). Recorded at raw 16 kHz PCM.</p>
-                      <div className="record-clock">{fmt(seconds)}</div>
-                      {!recording ? (
-                        <button className="primary-btn" onClick={startRecording}><Mic size={15} /> Start Recording</button>
+          <AnimatePresence mode="wait">
+            {tab === 'workspace' && (
+              <motion.div
+                key={result ? `results-${result.session_id ?? 'live'}` : 'workspace-intake'}
+                className="content"
+                {...pageTransition}
+              >
+                {!result ? (
+                  <>
+                    <div className="panel">
+                      <div className="panel-header">
+                        <div className="seg-tabs">
+                          <button
+                            className={inputMode === 'upload' ? 'selected' : ''}
+                            data-motion-pill="true"
+                            onClick={() => { setInputMode('upload'); setFile(null); setAudioUrl('') }}
+                          >
+                            {inputMode === 'upload' && (
+                              <motion.span
+                                layoutId="upload-mode-pill"
+                                className="seg-active-pill"
+                                transition={{ type: 'spring', stiffness: 500, damping: 38 }}
+                              />
+                            )}
+                            <Upload size={14} /> Upload Audio
+                          </button>
+                          <button
+                            className={inputMode === 'record' ? 'selected' : ''}
+                            data-motion-pill="true"
+                            onClick={() => { setInputMode('record'); setFile(null); setAudioUrl('') }}
+                          >
+                            {inputMode === 'record' && (
+                              <motion.span
+                                layoutId="upload-mode-pill"
+                                className="seg-active-pill"
+                                transition={{ type: 'spring', stiffness: 500, damping: 38 }}
+                              />
+                            )}
+                            <Mic size={14} /> Record Microphone
+                          </button>
+                        </div>
+                        <label className="toggle-chip">
+                          <input type="checkbox" checked={denoise} onChange={(e) => setDenoise(e.target.checked)} />
+                          Noise Reduction
+                        </label>
+                      </div>
+
+                      {inputMode === 'record' ? (
+                        <div className="record-box">
+                          <div className={`mic-badge ${recording ? 'live' : ''}`}><Mic size={22} /></div>
+                          <h3>{recording ? 'Recording Audio...' : file ? 'Recording Ready (16 kHz WAV)' : 'Capture Speech & Ambient Events'}</h3>
+                          <p className="muted" style={{ margin: '4px 0 0' }}>Speak naturally or produce foreground sounds (clapping, knocking, laughter). Recorded at raw 16 kHz PCM.</p>
+                          <div className="record-clock">{fmt(seconds)}</div>
+                          {!recording ? (
+                            <button className="primary-btn" onClick={startRecording}><Mic size={15} /> Start Recording</button>
+                          ) : (
+                            <button className="danger-btn" onClick={stopRecording}><Square size={14} /> Stop Recording</button>
+                          )}
+                        </div>
                       ) : (
-                        <button className="danger-btn" onClick={stopRecording}><Square size={14} /> Stop Recording</button>
+                        <div
+                          className={`dropzone ${drag ? 'dragging' : ''}`}
+                          onDragOver={(e) => { e.preventDefault(); setDrag(true) }}
+                          onDragLeave={() => setDrag(false)}
+                          onDrop={(e) => { e.preventDefault(); setDrag(false); chooseFile(e.dataTransfer.files[0]) }}
+                        >
+                          <div className="mic-badge"><Upload size={20} /></div>
+                          <h3>Drop audio file or select from disk</h3>
+                          <p className="muted" style={{ margin: '4px 0 12px' }}>Supports WAV, MP3, OGG, M4A, FLAC, and WebM.</p>
+                          <label className="secondary-btn">
+                            Choose File
+                            <input type="file" accept="audio/*" hidden onChange={(e) => chooseFile(e.target.files?.[0])} />
+                          </label>
+                        </div>
+                      )}
+
+                      {file && (
+                        <div className="list-card" style={{ marginTop: 14 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <FileAudio size={17} color="var(--primary)" />
+                            <div><b>{file.name}</b> <span className="meta-line mono">({(file.size / 1024).toFixed(1)} KB)</span></div>
+                          </div>
+                          <button className="secondary-btn" onClick={() => { setFile(null); setAudioUrl('') }}>Clear</button>
+                        </div>
+                      )}
+
+                      {audioUrl && <div style={{ marginTop: 14 }}><WavePlayer audioUrl={audioUrl} /></div>}
+
+                      {file && (
+                        <div className="row-between" style={{ marginTop: 14 }}>
+                          <span className="meta-line">{processing ? STAGES[stage] : 'Transcribes speech, separates speakers, detects room cues & extracts action items.'}</span>
+                          <button className="primary-btn" onClick={processAudio} disabled={processing}>
+                            {processing ? 'Analyzing...' : 'Analyze Audio'}
+                          </button>
+                        </div>
                       )}
                     </div>
-                  ) : (
-                    <div
-                      className={`dropzone ${drag ? 'dragging' : ''}`}
-                      onDragOver={(e) => { e.preventDefault(); setDrag(true) }}
-                      onDragLeave={() => setDrag(false)}
-                      onDrop={(e) => { e.preventDefault(); setDrag(false); chooseFile(e.dataTransfer.files[0]) }}
-                    >
-                      <div className="mic-badge"><Upload size={20} /></div>
-                      <h3>Drop audio file or select from disk</h3>
-                      <p className="muted" style={{ margin: '4px 0 12px' }}>Supports WAV, MP3, OGG, M4A, FLAC, and WebM.</p>
-                      <label className="secondary-btn">
-                        Choose File
-                        <input type="file" accept="audio/*" hidden onChange={(e) => chooseFile(e.target.files?.[0])} />
-                      </label>
-                    </div>
-                  )}
 
-                  {file && (
-                    <div className="list-card" style={{ marginTop: 14 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                        <FileAudio size={17} color="var(--primary)" />
-                        <div><b>{file.name}</b> <span className="meta-line mono">({(file.size / 1024).toFixed(1)} KB)</span></div>
-                      </div>
-                      <button className="secondary-btn" onClick={() => { setFile(null); setAudioUrl('') }}>Clear</button>
-                    </div>
-                  )}
-
-                  {audioUrl && <div style={{ marginTop: 14 }}><WavePlayer audioUrl={audioUrl} /></div>}
-
-                  {file && (
-                    <div className="row-between" style={{ marginTop: 14 }}>
-                      <span className="meta-line">{processing ? STAGES[stage] : 'Transcribes speech, separates speakers, detects room cues & extracts action items.'}</span>
-                      <button className="primary-btn" onClick={processAudio} disabled={processing}>
-                        {processing ? 'Analyzing...' : 'Analyze Audio'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <section className="panel">
-                  <div className="panel-header">
-                    <div>
-                      <h3><FolderOpen size={15} style={{ verticalAlign: 'middle', marginRight: 7, color: 'var(--primary)' }} />Saved Audio &amp; Meeting Files ({sessions.length})</h3>
-                      <p className="meta-line" style={{ margin: '2px 0 0' }}>Open recordings to review transcripts &amp; waveforms, rename files, delete old captures, or ask Voice Copilot.</p>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 280 }}>
-                      <Search size={14} color="var(--ink-dim)" />
-                      <input
-                        className="input-field"
-                        style={{ padding: '6px 10px', fontSize: 12.5 }}
-                        placeholder="Search files, speakers, or topics..."
-                        value={sessionSearch}
-                        onChange={(e) => setSessionSearch(e.target.value)}
-                      />
-                      <button
-                        className="secondary-btn"
-                        style={{ padding: '6px 10px', fontSize: 12 }}
-                        onClick={() => reloadMeta()}
-                        title="Refresh saved files"
-                        aria-label="Refresh saved files"
-                      >
-                        <RefreshCw size={13} />
-                      </button>
-                    </div>
-                  </div>
-                  {sessions.length === 0 ? (
-                    <p className="muted" style={{ margin: 0 }}>
-                      {sessionSearch ? `No saved files matched "${sessionSearch}".` : 'No saved recordings yet. Analyze an audio file above or save one from Live Meeting Radar.'}
-                    </p>
-                  ) : (
-                    <div className="file-table">
-                      {sessions.map((s) => {
-                        const speechTurns = (s.timeline || []).filter((t) => t.category === 'speech').length
-                        const cueCount = (s.timeline || []).filter((t) => t.category === 'sound_event').length
-                        const scen = s.metrics?.meeting_scenario?.scenario_label
-                        const actionCount = (s.metrics?.action_items || []).length
-                        const isRenaming = renamingId === s.id
-                        const isActive = activeSessionId === s.id
-                        const metaParts = [
-                          `${s.duration.toFixed(1)}s`,
-                          s.has_audio ? 'Audio WAV' : 'Transcript only',
-                          speechTurns > 0 ? `${speechTurns} turn${speechTurns > 1 ? 's' : ''}` : '',
-                          actionCount > 0 ? `${actionCount} action${actionCount > 1 ? 's' : ''}` : '',
-                          cueCount > 0 ? `${cueCount} cue${cueCount > 1 ? 's' : ''}` : '',
-                          scen || '',
-                        ].filter(Boolean)
-                        return (
-                          <div
-                            key={s.id}
-                            className={`file-row ${isActive ? 'selected' : ''}`}
+                    <section className="panel">
+                      <div className="panel-header">
+                        <div>
+                          <h3><FolderOpen size={15} style={{ verticalAlign: 'middle', marginRight: 7, color: 'var(--primary)' }} />Saved Audio &amp; Meeting Files ({sessions.length})</h3>
+                          <p className="meta-line" style={{ margin: '2px 0 0' }}>Open recordings to review transcripts &amp; waveforms, rename files, delete old captures, or ask Voice Copilot.</p>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 280 }}>
+                          <Search size={14} color="var(--ink-dim)" />
+                          <input
+                            className="input-field"
+                            style={{ padding: '6px 10px', fontSize: 12.5 }}
+                            placeholder="Search files, speakers, or topics..."
+                            value={sessionSearch}
+                            onChange={(e) => setSessionSearch(e.target.value)}
+                          />
+                          <button
+                            className="secondary-btn"
+                            style={{ padding: '6px 10px', fontSize: 12 }}
+                            onClick={() => reloadMeta()}
+                            title="Refresh saved files"
+                            aria-label="Refresh saved files"
                           >
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              {isRenaming ? (
-                                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-                                  <input
-                                    aria-label="Rename audio file"
-                                    className="input-field"
-                                    style={{ padding: '5px 9px', fontSize: 13, maxWidth: 340 }}
-                                    value={renameDraft}
-                                    onChange={(e) => setRenameDraft(e.target.value)}
-                                    onKeyDown={(e) => {
-                                      if (e.key === 'Enter') handleRenameSession(s.id, renameDraft)
-                                      if (e.key === 'Escape') { setRenamingId(null); setRenameDraft('') }
-                                    }}
-                                    autoFocus
-                                  />
-                                  <button className="primary-btn" style={{ padding: '5px 10px', fontSize: 12 }} onClick={() => handleRenameSession(s.id, renameDraft)}>
-                                    <Check size={13} /> Save
-                                  </button>
-                                  <button className="secondary-btn" style={{ padding: '5px 9px', fontSize: 12 }} onClick={() => { setRenamingId(null); setRenameDraft('') }}>
-                                    <X size={13} /> Cancel
-                                  </button>
-                                </div>
-                              ) : (
-                                <>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>{s.filename}</span>
-                                    <span className="meta-line mono">#{s.id}</span>
-                                  </div>
-                                  <div className="meta-line" style={{ marginTop: 2 }}>
-                                    {metaParts.join(' · ')}
-                                  </div>
-                                  {s.summary && (
-                                    <div className="muted" style={{ fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                      {s.summary}
+                            <RefreshCw size={13} />
+                          </button>
+                        </div>
+                      </div>
+                      {sessions.length === 0 ? (
+                        <p className="muted" style={{ margin: 0 }}>
+                          {sessionSearch ? `No saved files matched "${sessionSearch}".` : 'No saved recordings yet. Analyze an audio file above or save one from Live Meeting Radar.'}
+                        </p>
+                      ) : (
+                        <div className="file-table">
+                          {sessions.map((s) => {
+                            const speechTurns = (s.timeline || []).filter((t) => t.category === 'speech').length
+                            const cueCount = (s.timeline || []).filter((t) => t.category === 'sound_event').length
+                            const scen = s.metrics?.meeting_scenario?.scenario_label
+                            const actionCount = (s.metrics?.action_items || []).length
+                            const isRenaming = renamingId === s.id
+                            const isActive = activeSessionId === s.id
+                            const metaParts = [
+                              `${s.duration.toFixed(1)}s`,
+                              s.has_audio ? 'Audio WAV' : 'Transcript only',
+                              speechTurns > 0 ? `${speechTurns} turn${speechTurns > 1 ? 's' : ''}` : '',
+                              actionCount > 0 ? `${actionCount} action${actionCount > 1 ? 's' : ''}` : '',
+                              cueCount > 0 ? `${cueCount} cue${cueCount > 1 ? 's' : ''}` : '',
+                              scen || '',
+                            ].filter(Boolean)
+                            return (
+                              <div
+                                key={s.id}
+                                className={`file-row ${isActive ? 'selected' : ''}`}
+                              >
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  {isRenaming ? (
+                                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                                      <input
+                                        aria-label="Rename audio file"
+                                        className="input-field"
+                                        style={{ padding: '5px 9px', fontSize: 13, maxWidth: 340 }}
+                                        value={renameDraft}
+                                        onChange={(e) => setRenameDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') handleRenameSession(s.id, renameDraft)
+                                          if (e.key === 'Escape') { setRenamingId(null); setRenameDraft('') }
+                                        }}
+                                        autoFocus
+                                      />
+                                      <button className="primary-btn" style={{ padding: '5px 10px', fontSize: 12 }} onClick={() => handleRenameSession(s.id, renameDraft)}>
+                                        <Check size={13} /> Save
+                                      </button>
+                                      <button className="secondary-btn" style={{ padding: '5px 9px', fontSize: 12 }} onClick={() => { setRenamingId(null); setRenameDraft('') }}>
+                                        <X size={13} /> Cancel
+                                      </button>
                                     </div>
+                                  ) : (
+                                    <>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                        <span style={{ fontWeight: 600, color: 'var(--ink)' }}>{s.filename}</span>
+                                        <span className="meta-line mono">#{s.id}</span>
+                                      </div>
+                                      <div className="meta-line" style={{ marginTop: 2 }}>
+                                        {metaParts.join(' · ')}
+                                      </div>
+                                      {s.summary && (
+                                        <div className="muted" style={{ fontSize: 12, marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {s.summary}
+                                        </div>
+                                      )}
+                                    </>
                                   )}
-                                </>
-                              )}
-                            </div>
-                            {!isRenaming && (
-                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
-                                <button
-                                  className={s.has_audio ? 'primary-btn' : 'secondary-btn'}
-                                  style={{ padding: '6px 11px', fontSize: 12 }}
-                                  disabled={libraryBusyId === s.id}
-                                  title={s.has_audio ? 'Open analysis and play saved audio waveform' : 'Open transcript and analysis (older log without stored WAV)'}
-                                  onClick={() => openSessionById(s.id)}
-                                >
-                                  <Play size={13} /> {libraryBusyId === s.id ? 'Loading...' : s.has_audio ? 'Open & Play' : 'Open Report'}
-                                </button>
-                                <button
-                                  className="secondary-btn"
-                                  style={{ padding: '6px 10px', fontSize: 12 }}
-                                  onClick={() => { setActiveSessionId(s.id); setTab('agent') }}
-                                >
-                                  <Bot size={13} /> Ask Copilot
-                                </button>
-                                <button
-                                  className="secondary-btn"
-                                  style={{ padding: '6px 9px', fontSize: 12 }}
-                                  aria-label={`Rename ${s.filename}`}
-                                  onClick={() => { setRenamingId(s.id); setRenameDraft(s.filename) }}
-                                >
-                                  <Edit3 size={13} /> Rename
-                                </button>
-                                <button
-                                  className="danger-outline-btn"
-                                  style={{ padding: '6px 10px', fontSize: 12 }}
-                                  aria-label={`Delete ${s.filename}`}
-                                  disabled={libraryBusyId === s.id}
-                                  onClick={() => handleDeleteSession(s.id)}
-                                >
-                                  <Trash2 size={13} /> Delete
-                                </button>
+                                </div>
+                                {!isRenaming && (
+                                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', flexShrink: 0 }}>
+                                    <button
+                                      className={s.has_audio ? 'primary-btn' : 'secondary-btn'}
+                                      style={{ padding: '6px 11px', fontSize: 12 }}
+                                      disabled={libraryBusyId === s.id}
+                                      title={s.has_audio ? 'Open analysis and play saved audio waveform' : 'Open transcript and analysis (older log without stored WAV)'}
+                                      onClick={() => openSessionById(s.id)}
+                                    >
+                                      <Play size={13} /> {libraryBusyId === s.id ? 'Loading...' : s.has_audio ? 'Open & Play' : 'Open Report'}
+                                    </button>
+                                    <button
+                                      className="secondary-btn"
+                                      style={{ padding: '6px 10px', fontSize: 12 }}
+                                      onClick={() => { setActiveSessionId(s.id); setTab('agent') }}
+                                    >
+                                      <Bot size={13} /> Ask Copilot
+                                    </button>
+                                    <button
+                                      className="secondary-btn"
+                                      style={{ padding: '6px 9px', fontSize: 12 }}
+                                      aria-label={`Rename ${s.filename}`}
+                                      onClick={() => { setRenamingId(s.id); setRenameDraft(s.filename) }}
+                                    >
+                                      <Edit3 size={13} /> Rename
+                                    </button>
+                                    <button
+                                      className="danger-outline-btn"
+                                      style={{ padding: '6px 10px', fontSize: 12 }}
+                                      aria-label={`Delete ${s.filename}`}
+                                      disabled={libraryBusyId === s.id}
+                                      onClick={() => handleDeleteSession(s.id)}
+                                    >
+                                      <Trash2 size={13} /> Delete
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                </section>
-              </>
-            ) : (
-              <ResultsView
-                data={result}
-                audioUrl={audioUrl}
-                seekTo={seekTo}
-                onSeek={(t) => setSeekTo((prev) => ({ time: t, seq: (prev?.seq || 0) + 1 }))}
-                onOpenSimilar={(sid) => openSessionById(sid)}
-                onAskCopilot={() => {
-                  if (result.session_id) setActiveSessionId(result.session_id)
-                  setTab('agent')
-                }}
-                onRename={async (newName) => {
-                  if (result.session_id) await handleRenameSession(result.session_id, newName)
-                }}
-                onDelete={async () => {
-                  if (result.session_id) {
-                    await handleDeleteSession(result.session_id)
-                    setFile(null)
-                    setAudioUrl('')
-                  }
-                }}
-                onBack={() => { setResult(null); setFile(null); setAudioUrl(''); reloadMeta() }}
-              />
+                            )
+                          })}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                ) : (
+                  <ResultsView
+                    data={result}
+                    audioUrl={audioUrl}
+                    seekTo={seekTo}
+                    onSeek={(t) => setSeekTo((prev) => ({ time: t, seq: (prev?.seq || 0) + 1 }))}
+                    onOpenSimilar={(sid) => openSessionById(sid)}
+                    onAskCopilot={() => {
+                      if (result.session_id) setActiveSessionId(result.session_id)
+                      setTab('agent')
+                    }}
+                    onRename={async (newName) => {
+                      if (result.session_id) await handleRenameSession(result.session_id, newName)
+                    }}
+                    onDelete={async () => {
+                      if (result.session_id) {
+                        await handleDeleteSession(result.session_id)
+                        setFile(null)
+                        setAudioUrl('')
+                      }
+                    }}
+                    onBack={() => { setResult(null); setFile(null); setAudioUrl(''); reloadMeta() }}
+                  />
+                )}
+              </motion.div>
             )}
-          </div>
-        )}
 
-        {tab === 'authenticator' && <VoiceAuthenticatorView />}
-        {tab === 'watch' && (
-          <WatchView
-            onAlertLogged={() => reloadMeta()}
-            onSessionSaved={(sid) => {
-              setActiveSessionId(sid)
-              reloadMeta()
-            }}
-          />
-        )}
-        {tab === 'agent' && (
-          <AgentView
-            sessions={sessions}
-            activeSessionId={activeSessionId}
-            onSelectSessionId={setActiveSessionId}
-            onOpenInStudio={(sid) => openSessionById(sid)}
-            onDeleteSession={(sid) => handleDeleteSession(sid)}
-          />
-        )}
-        {tab === 'guide' && <AccessibilityGuideView onNavigate={(t) => { setTab(t); setError('') }} />}
-      </main>
+            {tab === 'authenticator' && (
+              <motion.div key="authenticator" {...pageTransition}>
+                <VoiceAuthenticatorView />
+              </motion.div>
+            )}
+            {tab === 'watch' && (
+              <motion.div key="watch" {...pageTransition}>
+                <WatchView
+                  onAlertLogged={() => reloadMeta()}
+                  onSessionSaved={(sid) => {
+                    setActiveSessionId(sid)
+                    reloadMeta()
+                  }}
+                />
+              </motion.div>
+            )}
+            {tab === 'agent' && (
+              <motion.div key="agent" {...pageTransition}>
+                <AgentView
+                  sessions={sessions}
+                  activeSessionId={activeSessionId}
+                  onSelectSessionId={setActiveSessionId}
+                  onOpenInStudio={(sid) => openSessionById(sid)}
+                  onDeleteSession={(sid) => handleDeleteSession(sid)}
+                />
+              </motion.div>
+            )}
+            {tab === 'guide' && (
+              <motion.div key="guide" {...pageTransition}>
+                <AccessibilityGuideView onNavigate={(t) => { setTab(t); setError('') }} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
 
-      {showSpecs && <EngineSpecsModal onClose={() => setShowSpecs(false)} />}
-    </div>
+        <AnimatePresence>
+          {showSpecs && <EngineSpecsModal onClose={() => setShowSpecs(false)} />}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
   )
 }
 
@@ -765,10 +838,7 @@ function ResultsView({
 
       {voiceAuth && voiceAuth.verdict && (
         <section
-          className="panel"
-          style={{
-            borderLeft: `3px solid ${voiceAuth.is_synthetic ? 'var(--danger)' : voiceAuth.authenticity_score >= 68 ? 'var(--signal)' : 'var(--warning)'}`,
-          }}
+          className={`panel ${voiceAuth.is_synthetic ? 'danger' : voiceAuth.authenticity_score >= 68 ? 'ok' : 'warn'}`}
         >
           <div className="row-between">
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -877,18 +947,33 @@ function ResultsView({
         </div>
         {data.timeline.length > 0 && (
           <div className="filter-bar" role="group" aria-label="Filter timeline rows">
-            <button className={`filter-chip ${timelineFilter === 'all' ? 'active' : ''}`} onClick={() => setTimelineFilter('all')}>
-              All ({data.timeline.length})
-            </button>
-            <button className={`filter-chip ${timelineFilter === 'speech' ? 'active' : ''}`} onClick={() => setTimelineFilter('speech')}>
-              Speech ({speechCount})
-            </button>
-            <button className={`filter-chip ${timelineFilter === 'questions' ? 'active' : ''}`} onClick={() => setTimelineFilter('questions')}>
-              Questions ({questionCount})
-            </button>
-            <button className={`filter-chip ${timelineFilter === 'sounds' ? 'active' : ''}`} onClick={() => setTimelineFilter('sounds')}>
-              Room Cues ({soundCount})
-            </button>
+            {(
+              [
+                ['all', `All (${data.timeline.length})`],
+                ['speech', `Speech (${speechCount})`],
+                ['questions', `Questions (${questionCount})`],
+                ['sounds', `Room Cues (${soundCount})`],
+              ] as const
+            ).map(([key, label]) => {
+              const active = timelineFilter === key
+              return (
+                <button
+                  key={key}
+                  className={`filter-chip ${active ? 'active' : ''}`}
+                  data-motion-pill="true"
+                  onClick={() => setTimelineFilter(key)}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="timeline-filter-pill"
+                      className="filter-active-pill"
+                      transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                    />
+                  )}
+                  {label}
+                </button>
+              )
+            })}
           </div>
         )}
         {filteredTimeline.length === 0 ? (
@@ -899,13 +984,20 @@ function ResultsView({
           </p>
         ) : (
           <div className="timeline">
-            {filteredTimeline.map((item) => {
+            {filteredTimeline.map((item, idx) => {
               const spk = item.speaker || item.label || 'Speaker 1'
               const spkColor = spk.includes('2') ? 'var(--violet)' : spk.includes('3') ? 'var(--signal)' : 'var(--primary)'
               const isPlayingRow = Boolean(audioUrl && playTime > 0 && playTime >= item.start && playTime <= item.end)
               const empClass = item.emphasis_tag === 'Urgent' ? 'danger' : item.emphasis_tag === 'Emphatic' ? 'warn' : item.emphasis_tag === 'Assertive' ? 'accent' : ''
               return (
-                <button key={item.id} className={`timeline-row ${item.category} ${isPlayingRow ? 'playing' : ''}`} onClick={() => onSeek(item.start)}>
+                <motion.button
+                  key={item.id}
+                  className={`timeline-row ${item.category} ${isPlayingRow ? 'playing' : ''}`}
+                  initial={{ opacity: 0, y: 5 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.18, delay: idx < 12 ? idx * 0.015 : 0 }}
+                  onClick={() => onSeek(item.start)}
+                >
                   <span className="time">{item.start.toFixed(2)}s – {item.end.toFixed(2)}s</span>
                   <span className="actor" style={item.category === 'speech' ? { color: spkColor } : { color: 'var(--warning)' }}>
                     {item.category === 'speech' ? spk : item.label}
@@ -934,7 +1026,7 @@ function ResultsView({
                     )}
                   </span>
                   <span className="conf">{item.confidence != null ? `${(item.confidence * 100).toFixed(1)}%` : ''}</span>
-                </button>
+                </motion.button>
               )
             })}
           </div>
@@ -1076,56 +1168,64 @@ function ResultsView({
                 {showDsp ? 'Hide Plots' : 'Inspect Plots'}
               </button>
             </div>
-            {showDsp && (
-              <>
-                <div className="notice-bar" style={{ borderLeftColor: 'var(--primary)', marginBottom: 14, color: 'var(--ink)' }}>
-                  <b>Plain-English Signal Summary:</b>{' '}
-                  {snrGain >= 3 ? `Background noise reduced by +${snrGain} dB. ` : 'Clean capture. '}
-                  {speechCount > 0 ? `${speechCount} speech turn${speechCount > 1 ? 's' : ''} (${activeSpan}${spkTotal > 1 ? `, ${spkTotal} speakers` : ''})` : 'No prominent speech'}
-                  {soundCount > 0 ? ` with ${soundCount} isolated room cue${soundCount > 1 ? 's' : ''}.` : ' against quiet background.'}
-                </div>
-                <div className="grid-2">
-                  <DualLineCanvas
-                    primary={diag.waveform || []}
-                    secondary={diag.waveform_denoised || []}
-                    labelA="Raw Mic"
-                    labelB="Denoised (Boll OLA)"
-                    mode="waveform"
-                    durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
-                    subtitle="Time-domain loudness over seconds. Narrower blue line in pauses shows noise removed."
-                    interpretation={waveMeaning}
-                  />
-                  <SpectrogramCanvas
-                    matrix={diag.stft_matrix || []}
-                    title="2D STFT Power Spectrogram (0–8 kHz)"
-                    mode="stft"
-                    durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
-                    maxFreqHz={diag.nyquist_hz || 8000}
-                    subtitle="Frequency brightness over time; dark regions are silence (-75 dB floor)."
-                    interpretation={stftMeaning}
-                  />
-                  <SpectrogramCanvas
-                    matrix={diag.mfcc || []}
-                    title="13-MFCC Cepstral Profile"
-                    mode="mfcc"
-                    durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
-                    subtitle="Vocal tract shape fingerprints (c1–c13) used by the AI to separate voices & match clips."
-                    interpretation={mfccMeaning}
-                  />
-                  <DualLineCanvas
-                    primary={diag.fft_mag_db || []}
-                    secondary={diag.lpc_envelope_db || []}
-                    labelA="Peak-Frame FFT Spectrum (dB)"
-                    labelB="LPC Vocal-Tract Envelope (dB)"
-                    mode="spectrum"
-                    maxFreqHz={diag.nyquist_hz || 8000}
-                    formantsHz={diag.lpc_formants_hz || []}
-                    subtitle="Smooth blue resonance envelope over raw orange voice harmonics (F1–F3 vowel pins)."
-                    interpretation={lpcMeaning}
-                  />
-                </div>
-              </>
-            )}
+            <AnimatePresence initial={false}>
+              {showDsp && (
+                <motion.div
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                  style={{ overflow: 'hidden' }}
+                >
+                  <div className="notice-bar" style={{ marginBottom: 14, color: 'var(--ink)' }}>
+                    <b>Plain-English Signal Summary:</b>{' '}
+                    {snrGain >= 3 ? `Background noise reduced by +${snrGain} dB. ` : 'Clean capture. '}
+                    {speechCount > 0 ? `${speechCount} speech turn${speechCount > 1 ? 's' : ''} (${activeSpan}${spkTotal > 1 ? `, ${spkTotal} speakers` : ''})` : 'No prominent speech'}
+                    {soundCount > 0 ? ` with ${soundCount} isolated room cue${soundCount > 1 ? 's' : ''}.` : ' against quiet background.'}
+                  </div>
+                  <div className="grid-2">
+                    <DualLineCanvas
+                      primary={diag.waveform || []}
+                      secondary={diag.waveform_denoised || []}
+                      labelA="Raw Mic"
+                      labelB="Denoised (Boll OLA)"
+                      mode="waveform"
+                      durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
+                      subtitle="Time-domain loudness over seconds. Narrower blue line in pauses shows noise removed."
+                      interpretation={waveMeaning}
+                    />
+                    <SpectrogramCanvas
+                      matrix={diag.stft_matrix || []}
+                      title="2D STFT Power Spectrogram (0–8 kHz)"
+                      mode="stft"
+                      durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
+                      maxFreqHz={diag.nyquist_hz || 8000}
+                      subtitle="Frequency brightness over time; dark regions are silence (-75 dB floor)."
+                      interpretation={stftMeaning}
+                    />
+                    <SpectrogramCanvas
+                      matrix={diag.mfcc || []}
+                      title="13-MFCC Cepstral Profile"
+                      mode="mfcc"
+                      durationSec={diag.diag_duration_s || Math.min(data.duration, 6)}
+                      subtitle="Vocal tract shape fingerprints (c1–c13) used by the AI to separate voices & match clips."
+                      interpretation={mfccMeaning}
+                    />
+                    <DualLineCanvas
+                      primary={diag.fft_mag_db || []}
+                      secondary={diag.lpc_envelope_db || []}
+                      labelA="Peak-Frame FFT Spectrum (dB)"
+                      labelB="LPC Vocal-Tract Envelope (dB)"
+                      mode="spectrum"
+                      maxFreqHz={diag.nyquist_hz || 8000}
+                      formantsHz={diag.lpc_formants_hz || []}
+                      subtitle="Smooth blue resonance envelope over raw orange voice harmonics (F1–F3 vowel pins)."
+                      interpretation={lpcMeaning}
+                    />
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </section>
         )
       })()}

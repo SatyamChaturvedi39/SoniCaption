@@ -89,9 +89,9 @@ export function SpectrogramCanvas({
     const plotW = W - padL - padR
     const plotH = H - padT - padB
 
-    const bgColor = isDark ? '#11161f' : '#ffffff'
-    const frameColor = isDark ? '#2a3342' : '#cbd5e1'
-    const axisColor = isDark ? '#94a3b8' : '#475569'
+    const bgColor = isDark ? '#0c0c0f' : '#ffffff'
+    const frameColor = isDark ? '#27272a' : '#cbd5e1'
+    const axisColor = isDark ? '#a1a1aa' : '#475569'
 
     ctx.clearRect(0, 0, W, H)
     ctx.fillStyle = bgColor
@@ -248,13 +248,13 @@ export function DualLineCanvas({
     const plotW = W - padL - padR
     const plotH = H - padT - padB
 
-    const bgColor = isDark ? '#11161f' : '#ffffff'
-    const frameColor = isDark ? '#2a3342' : '#cbd5e1'
-    const gridColor = isDark ? '#1c2432' : '#f1f5f9'
-    const axisColor = isDark ? '#94a3b8' : '#475569'
+    const bgColor = isDark ? '#0c0c0f' : '#ffffff'
+    const frameColor = isDark ? '#27272a' : '#cbd5e1'
+    const gridColor = isDark ? '#18181f' : '#f1f5f9'
+    const axisColor = isDark ? '#a1a1aa' : '#475569'
     const linePrimary = isDark ? '#fb923c' : '#ea580c'
-    const lineSecondary = isDark ? '#38bdf8' : '#1d4ed8'
-    const formantColor = isDark ? '#34d399' : '#047857'
+    const lineSecondary = isDark ? '#38bdf8' : '#0284c7'
+    const formantColor = isDark ? '#34d399' : '#059669'
 
     ctx.clearRect(0, 0, W, H)
     ctx.fillStyle = bgColor
@@ -375,7 +375,7 @@ export function DualLineCanvas({
     <div className="canvas-frame">
       <div className="canvas-legend" style={{ marginBottom: subtitle ? 2 : 8 }}>
         <span><i style={{ background: isDark ? '#fb923c' : '#ea580c' }} /> {labelA}</span>
-        {secondary?.length ? <span><i style={{ background: isDark ? '#38bdf8' : '#1d4ed8' }} /> {labelB}</span> : null}
+        {secondary?.length ? <span><i style={{ background: isDark ? '#38bdf8' : '#0284c7' }} /> {labelB}</span> : null}
       </div>
       {subtitle && <div className="muted" style={{ fontSize: 11, marginBottom: 8 }}>{subtitle}</div>}
       <canvas ref={ref} width={580} height={185} className="lab-canvas" />

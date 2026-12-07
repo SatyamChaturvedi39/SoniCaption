@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { motion } from 'framer-motion'
 import {
   Activity,
   AlertTriangle,
@@ -280,7 +281,13 @@ export function AgentView({
                 {t.text}
               </div>
             ) : (
-              <div key={i} className={`chat-msg ${t.role}`}>
+              <motion.div
+                key={i}
+                className={`chat-msg ${t.role}`}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              >
                 <div className="meta-line mono" style={{ fontSize: 10.5, marginBottom: 4 }}>
                   {t.role === 'user' ? 'USER' : 'SONIC COPILOT'}
                   {t.focusedFile ? ` · File: ${t.focusedFile}` : ''}
@@ -310,7 +317,7 @@ export function AgentView({
                     ))}
                   </div>
                 )}
-              </div>
+              </motion.div>
             )
           )}
           <div ref={chatEndRef} />
@@ -911,12 +918,13 @@ export function VoiceAuthenticatorView() {
               ? 'Human Authenticity'
               : 'Mixed Score'
           return (
-          <div>
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          >
             <div
-              className="panel"
-              style={{
-                borderLeft: `3px solid ${result.is_synthetic ? 'var(--danger)' : result.authenticity_score >= 65 ? 'var(--signal)' : 'var(--warning)'}`,
-              }}
+              className={`panel ${result.is_synthetic ? 'danger' : result.authenticity_score >= 65 ? 'ok' : 'warn'}`}
             >
               <div className="row-between">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -999,7 +1007,7 @@ export function VoiceAuthenticatorView() {
                 </div>
               </div>
             )}
-          </div>
+          </motion.div>
           )
         })()}
       </div>
@@ -1020,12 +1028,31 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
     ['sneezing', '0.94', '0.85', '0.90', '55'],
     ['speech (neg guard)', '0.88', '0.79', '0.83', '28'],
   ]
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
   return (
-    <div
-      style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.45)', backdropFilter: 'blur(4px)', display: 'grid', placeItems: 'center', zIndex: 50, padding: 20 }}
+    <motion.div
+      className="modal-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.16 }}
       onClick={onClose}
     >
-      <div className="panel" style={{ maxWidth: 640, width: '100%', maxHeight: '85vh', overflowY: 'auto' }} onClick={(e) => e.stopPropagation()}>
+      <motion.div
+        className="modal-card"
+        initial={{ opacity: 0, scale: 0.96, y: 10 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.97, y: 6 }}
+        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="panel-header">
           <div>
             <h3>SonicCaption Engine Architecture</h3>
@@ -1049,8 +1076,8 @@ export function EngineSpecsModal({ onClose }: { onClose: () => void }) {
           <div style={{ fontSize: 12 }} className="tag ok"><CheckCircle2 size={13} /> Weights Loaded: backend/src/soniccaption/services/weights/</div>
           <div className="meta-line">10-class trained vocabulary: merges applause, footsteps &amp; heavy impacts into <code>clapping</code> and omits <code>siren</code> for indoor meeting accuracy.</div>
         </div>
-      </div>
-    </div>
+      </motion.div>
+    </motion.div>
   )
 }
 

@@ -36,9 +36,9 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
     if (!containerRef.current || !audioUrl) return
     const ws = WaveSurfer.create({
       container: containerRef.current,
-      waveColor: isDark ? '#3c4759' : '#cbd5e1',
-      progressColor: isDark ? '#3b82f6' : '#1d4ed8',
-      cursorColor: isDark ? '#eef2f6' : '#161614',
+      waveColor: isDark ? '#3f3f46' : '#cbd5e1',
+      progressColor: isDark ? '#38bdf8' : '#0284c7',
+      cursorColor: isDark ? '#fafafa' : '#0f172a',
       cursorWidth: 2,
       barWidth: 2,
       barGap: 2,
@@ -70,9 +70,9 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
   useEffect(() => {
     try {
       wsRef.current?.setOptions({
-        waveColor: isDark ? '#3c4759' : '#cbd5e1',
-        progressColor: isDark ? '#3b82f6' : '#1d4ed8',
-        cursorColor: isDark ? '#eef2f6' : '#161614',
+        waveColor: isDark ? '#3f3f46' : '#cbd5e1',
+        progressColor: isDark ? '#38bdf8' : '#0284c7',
+        cursorColor: isDark ? '#fafafa' : '#0f172a',
       })
     } catch { /* ignore */ }
   }, [isDark])
@@ -85,13 +85,13 @@ export function WavePlayer({ audioUrl, seekTo, onTimeUpdate, onError }: Props) {
   }, [seekTo])
 
   return (
-    <div className="wave-player">
+    <div className="wave-player wave-dock">
       <div className="wave-controls">
         <button className="primary-btn" onClick={() => wsRef.current?.playPause()}>
           {playing ? <Pause size={14} /> : <Play size={14} />}
           {playing ? 'Pause' : 'Play'}
         </button>
-        <span className="wave-time">
+        <span className="wave-time mono">
           <Volume2 size={14} /> {fmt(current)} / {fmt(duration)}
         </span>
       </div>
